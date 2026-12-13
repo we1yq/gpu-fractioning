@@ -629,6 +629,131 @@ func TestSetActiveThreadPercentageRange(t *testing.T) {
 	}
 }
 
+// TestSMPartitionCommandArgs checks the exact argv shape for every
+// sm-partition verb against the sequence verified on driver 620.70.06 (see
+// docs/static-sm-partition-scoping.md §2.2): unlike every namespace verb,
+// these all carry --device=<uuid>.
+func TestSMPartitionCommandArgs(t *testing.T) {
+	tests := []struct {
+		name string
+		call func(c *Control) error
+		want []string
+	}{
+		{
+			name: "create",
+			call: func(c *Control) error {
+				return c.CreateSMPartition(context.Background(), "s1", "GPU-abc", "kai_abc_0011", 20)
+			},
+			want: []string{"-p", "3", "sm-partition", "create", "kai_abc_0011", "--server=s1", "--device=GPU-abc", "--chunks=20"},
+		},
+		{
+			name: "bind namespace to partition",
+			call: func(c *Control) error {
+				return c.SetNamespaceSMPartition(context.Background(), "s1", "GPU-abc", "kai_abc_0011", "kai_abc_0011")
+			},
+			want: []string{"-p", "3", "namespace", "set", "kai_abc_0011", "--server=s1", "--device=GPU-abc", "--sm-partition=kai_abc_0011"},
+		},
+		{
+			name: "delete",
+			call: func(c *Control) error {
+				return c.DeleteSMPartition(context.Background(), "s1", "GPU-abc", "kai_abc_0011")
+			},
+			want: []string{"-p", "3", "sm-partition", "delete", "kai_abc_0011", "--server=s1", "--device=GPU-abc"},
+		},
+		{
+			name: "list",
+			call: func(c *Control) error {
+				_, err := c.SMPartitionNames(context.Background(), "s1")
+				return err
+			},
+			want: []string{"-p", "3", "sm-partition", "list", "--server=s1"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rec := &recorder{}
+			c := New(Options{Binary: "mps", ControlPort: "3", Run: rec.run, Log: quietLogger()})
+
+			if err := tt.call(c); err != nil {
+				t.Fatalf("call returned error: %v", err)
+			}
+			if got := rec.call(t, 0); !slices.Equal(got, tt.want) {
+				t.Errorf("argv = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestSMPartitionCommandsRejectInvalidNamesOrNoDevice mirrors
+// TestNamespaceCommandsRejectInvalidNames: a bad partition name must not
+// reach the daemon, and neither must a missing device — every sm-partition
+// verb requires one (see docs/static-sm-partition-scoping.md §2.2), unlike
+// every namespace verb.
+func TestSMPartitionCommandsRejectInvalidNamesOrNoDevice(t *testing.T) {
+	invalidNames := []string{"", "kai-abc", "KAI_ABC", "kai abc", "kai/abc", "kai.abc", "kai\nabc"}
+
+	for _, name := range invalidNames {
+		rec := &recorder{}
+		c := New(Options{Binary: "mps", ControlPort: "3", Run: rec.run, Log: quietLogger()})
+
+		if err := c.CreateSMPartition(context.Background(), "s1", "GPU-abc", name, 20); err == nil {
+			t.Errorf("CreateSMPartition(%q) error = nil, want a rejection", name)
+		}
+		if err := c.DeleteSMPartition(context.Background(), "s1", "GPU-abc", name); err == nil {
+			t.Errorf("DeleteSMPartition(%q) error = nil, want a rejection", name)
+		}
+		if err := c.SetNamespaceSMPartition(context.Background(), "s1", "GPU-abc", "kai_ns_1", name); err == nil {
+			t.Errorf("SetNamespaceSMPartition(partition=%q) error = nil, want a rejection", name)
+		}
+		if len(rec.calls) != 0 {
+			t.Errorf("name %q reached the control daemon as %v", name, rec.calls)
+		}
+	}
+
+	// A missing device must be rejected even with an otherwise-valid name.
+	rec := &recorder{}
+	c := New(Options{Binary: "mps", ControlPort: "3", Run: rec.run, Log: quietLogger()})
+	if err := c.CreateSMPartition(context.Background(), "s1", "", "kai_abc_0011", 20); err == nil {
+		t.Error("CreateSMPartition with no device: error = nil, want a rejection")
+	}
+	if err := c.DeleteSMPartition(context.Background(), "s1", "", "kai_abc_0011"); err == nil {
+		t.Error("DeleteSMPartition with no device: error = nil, want a rejection")
+	}
+	if err := c.SetNamespaceSMPartition(context.Background(), "s1", "", "kai_ns_1", "kai_abc_0011"); err == nil {
+		t.Error("SetNamespaceSMPartition with no device: error = nil, want a rejection")
+	}
+	if len(rec.calls) != 0 {
+		t.Errorf("missing device reached the control daemon as %v", rec.calls)
+	}
+}
+
+// TestCreateSMPartitionChunksRange: chunks must be at least 1 — there is no
+// "unlimited" sentinel the way 0 means to active-thread-percentage, but a
+// partition of 0 chunks is not a reservation of anything and the daemon's
+// own error for it would be a generic usage error.
+func TestCreateSMPartitionChunksRange(t *testing.T) {
+	for _, chunks := range []int{-1, 0} {
+		rec := &recorder{}
+		c := New(Options{Binary: "mps", ControlPort: "3", Run: rec.run, Log: quietLogger()})
+
+		if err := c.CreateSMPartition(context.Background(), "s1", "GPU-abc", "kai_x_1", chunks); err == nil {
+			t.Errorf("chunks %d was accepted, want a rejection", chunks)
+		}
+		if len(rec.calls) != 0 {
+			t.Errorf("chunks %d reached the control daemon as %v", chunks, rec.calls)
+		}
+	}
+
+	for _, chunks := range []int{1, 20, 54} {
+		rec := &recorder{}
+		c := New(Options{Binary: "mps", ControlPort: "3", Run: rec.run, Log: quietLogger()})
+		if err := c.CreateSMPartition(context.Background(), "s1", "GPU-abc", "kai_x_1", chunks); err != nil {
+			t.Errorf("chunks %d was rejected: %v", chunks, err)
+		}
+	}
+}
+
 // TestParseAbsolutePath covers the output shapes `namespace get` might print a
 // path in. The path is bind-mounted into a container, so a misread is not a
 // failed command — it is a container mounted somewhere else, which is exactly

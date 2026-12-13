@@ -156,6 +156,10 @@ const (
 	// namespaceModule is the control-daemon module that owns namespaces.
 	namespaceModule = "namespace"
 
+	// smPartitionModule is the control-daemon module that owns static SM
+	// partitions (chunk reservations from a device's chunk pool).
+	smPartitionModule = "sm-partition"
+
 	// pipeDirectoryField is the `namespace get` field holding the directory the
 	// namespace's control socket lives in — the directory a container must be
 	// handed as CUDA_MPS_PIPE_DIRECTORY to be inside the namespace (and thus
@@ -290,6 +294,126 @@ func checkNamespaceArgs(server, name string) error {
 	}
 	if !ValidNamespaceName(name) {
 		return fmt.Errorf("invalid MPS namespace name %q: only lowercase letters, digits and underscores are accepted", name)
+	}
+	return nil
+}
+
+// ── SM partitions (static, hard-walled chunk reservations) ─────────────────
+//
+// Unlike a namespace's active-thread percentage, every sm-partition verb and
+// `namespace set --sm-partition=` take a --device=<GPU UUID>: a partition is
+// reserved from one device's 54-chunk pool (A100; chunk count is
+// device-model-dependent), not from the server as a whole. Verified against
+// nvidia-cuda-mps-control on driver 620.70.06:
+//
+//	sm-partition create <name> --server=<server> --device=<uuid> --chunks=<n>
+//	namespace set <ns> --server=<server> --device=<uuid> --sm-partition=<name>
+//	sm-partition delete <name> --server=<server> --device=<uuid>
+//	sm-partition list --server=<server>
+//
+// See docs/static-sm-partition-scoping.md §1 before wiring these into
+// mpsns: whether the --sm-partition binding is authoritative against a
+// client's own CUDA_MPS_SM_PARTITION, the way a namespace's
+// active-thread-percentage is authoritative against the client's own
+// CUDA_MPS_ACTIVE_THREAD_PERCENTAGE, has not been verified on this driver.
+// These wrappers are plumbing only; they create and bind exactly what they
+// are asked to and make no claim about what that binding enforces.
+
+// CreateSMPartition reserves chunks SMs of device from server's chunk pool,
+// as a new partition named name.
+//
+// Creating a partition that already exists is an error from the daemon, same
+// as CreateNamespace; callers that must be idempotent should settle it the
+// same way — by listing (SMPartitionNames) rather than trusting a create
+// failure to mean "already there."
+func (c *Control) CreateSMPartition(ctx context.Context, server, device, name string, chunks int) error {
+	if err := checkSMPartitionArgs(server, device, name); err != nil {
+		return err
+	}
+	if chunks < 1 {
+		return fmt.Errorf("sm-partition chunk count %d for partition %q is out of range, expected at least 1", chunks, name)
+	}
+	if _, err := c.exec(ctx, c.timeout, smPartitionModule, "create", name,
+		"--server="+server,
+		"--device="+device,
+		"--chunks="+strconv.Itoa(chunks),
+	); err != nil {
+		return fmt.Errorf("creating MPS sm-partition %q (%d chunks) on server %q device %q: %w", name, chunks, server, device, err)
+	}
+	return nil
+}
+
+// DeleteSMPartition removes a partition from the device's chunk pool. Like
+// DeleteNamespace, it fails while a namespace is still bound to it (via
+// `namespace set --sm-partition=`) with a client attached, so callers delete
+// on container teardown and retry rather than assuming a single attempt
+// succeeds.
+func (c *Control) DeleteSMPartition(ctx context.Context, server, device, name string) error {
+	if err := checkSMPartitionArgs(server, device, name); err != nil {
+		return err
+	}
+	if _, err := c.exec(ctx, c.timeout, smPartitionModule, "delete", name, "--server="+server, "--device="+device); err != nil {
+		return fmt.Errorf("deleting MPS sm-partition %q on server %q device %q: %w", name, server, device, err)
+	}
+	return nil
+}
+
+// SMPartitionNames lists the partitions the server currently has, across all
+// of its devices. Parsing is permissive for the same reason
+// NamespaceNames's is: the output format is not a published interface, and
+// the caller (reconciliation) only ever acts on names carrying its own
+// generated prefix.
+func (c *Control) SMPartitionNames(ctx context.Context, server string) ([]string, error) {
+	if server == "" {
+		return nil, fmt.Errorf("listing MPS sm-partitions: server name is empty")
+	}
+	out, err := c.exec(ctx, c.timeout, smPartitionModule, "list", "--server="+server)
+	if err != nil {
+		return nil, fmt.Errorf("listing MPS sm-partitions on server %q: %w", server, err)
+	}
+	return parseNamespaceNames(out), nil
+}
+
+// SetNamespaceSMPartition binds namespace to the given partition on device,
+// so a client attaching to the namespace lands on that partition's chunks
+// instead of the server's general pool.
+//
+// Like SetNamespaceActiveThreadPercentage, this FAILS while the namespace
+// has an active client — the same reason applies: the binding must happen
+// before the container's first CUDA process exists.
+func (c *Control) SetNamespaceSMPartition(ctx context.Context, server, device, namespace, partition string) error {
+	if err := checkSMPartitionArgs(server, device, partition); err != nil {
+		return err
+	}
+	if !ValidNamespaceName(namespace) {
+		return fmt.Errorf("invalid MPS namespace name %q: only lowercase letters, digits and underscores are accepted", namespace)
+	}
+	_, err := c.exec(ctx, c.timeout, namespaceModule, "set", namespace,
+		"--server="+server,
+		"--device="+device,
+		"--sm-partition="+partition)
+	if err != nil {
+		return fmt.Errorf("binding MPS namespace %q to sm-partition %q (server %q, device %q): %w", namespace, partition, server, device, err)
+	}
+	return nil
+}
+
+// checkSMPartitionArgs rejects the inputs the daemon would reject for an
+// sm-partition verb, with an error that names which one was wrong.
+//
+// A partition name shares the namespace module's name grammar
+// ([a-z0-9_]+); nothing in our own driver-620 experiments or issue #143
+// suggests otherwise, so ValidNamespaceName is reused rather than
+// duplicating the pattern.
+func checkSMPartitionArgs(server, device, name string) error {
+	if server == "" {
+		return fmt.Errorf("MPS sm-partition operation needs a server name")
+	}
+	if device == "" {
+		return fmt.Errorf("MPS sm-partition operation needs a device UUID")
+	}
+	if !ValidNamespaceName(name) {
+		return fmt.Errorf("invalid MPS sm-partition name %q: only lowercase letters, digits and underscores are accepted", name)
 	}
 	return nil
 }
