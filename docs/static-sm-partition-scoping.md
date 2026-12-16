@@ -2,8 +2,9 @@
 
 Status: scoping only, no working deployment. Repo pinned at PR147 commit
 `af0544e4dbd1d8e03ca14fc1e06d6265fabed99b`. Written against driver 615
-semantics documented in this codebase; **not yet re-verified on driver 620**
-(see §1, the one blocking open question).
+semantics documented in this codebase; **the §1 blocking question has now
+been tested on driver 620.70.06 (2026-12-17, our own dual-A100 node) — see
+§1 for the result.**
 
 ## 0. TL;DR
 
@@ -16,18 +17,21 @@ semantics documented in this codebase; **not yet re-verified on driver 620**
   --sm-partition=<name>` instead of `--active-thread-percentage=<N>`.
 - The node-side (`mpsd`/`mpsctl`) change is small and mechanical — see §2.
   A first-draft patch for it is attached (§5).
-- The one thing that is **not** small, and must be resolved before this
-  mode is sold as a security/isolation feature, is §1: this repo's own doc
-  comments say static partitions are deliberately not used because the
-  partition a client actually joins is client-chosen and unvalidated against
-  the namespace. If that is still true on driver 620, `static-partition`
-  is a resource-reservation/precision feature, not an isolation boundary,
-  and should be documented as such.
+- §1 was the blocking open question: this repo's own doc comments say
+  static partitions are deliberately not used because the partition a
+  client actually joins is client-chosen and unvalidated against the
+  namespace. **Tested on driver 620.70.06 (§1): `namespace set
+  --sm-partition=` IS authoritative.** A client bound to a namespace whose
+  admin-side binding points at a 40-SM partition could not escape to a
+  60-SM partition by setting its own `CUDA_MPS_SM_PARTITION` — it stayed
+  capped at 40 SMs. This is a different code path from the bare
+  client-chosen value issue #143 measured, and on this driver it behaves
+  like ATP's namespace ceiling: admin-side binding wins.
 - KAI-Scheduler-side chunk-aware admission and the sharing-mode exclusivity
   lock (§3, §4) are scoped as separate, flagged follow-up work in a
   different repo; this pass does not patch KAI-Scheduler.
 
-## 1. Blocking open question: is `namespace set --sm-partition=` forgeable?
+## 1. Resolved: is `namespace set --sm-partition=` forgeable? No, on driver 620.70.06.
 
 `fractioning-manager/mpsd/internal/mpsns/manager.go` (package doc, lines
 50–53) says, verbatim:
@@ -72,22 +76,75 @@ uneven granularity, elastic borrowing (`--shareable`/`--max-chunks`/
 `--contract-timeout`), protection against an unpartitioned client joining
 by accident, and the stronger documented guarantee.
 
-**Recommended next step, before writing more than the draft in §5**: on
-our own A100 (driver 620.70.06), repeat the issue #143 experiment but
-through `namespace set --sm-partition=`, i.e.:
+**Experiment run 2026-12-17, dual-A100 node, driver 620.70.06, CUDA MPS
+control binary version 13050.** Measured with a PTX `%smid` probe
+(`smcompute.py`: launches a kernel with `GRID=4000` blocks, records every
+SM a block actually ran on via `atom.global.add` into a per-SM counter,
+reports the count of distinct SMs touched across ~15k launches/run — this
+directly measures hardware SM occupancy, not a self-reported value).
+
+Setup:
 
 ```
-sm-partition create pa --server=s1 --device=$GPU --chunks=20
-sm-partition create pb --server=s1 --device=$GPU --chunks=40
+sm-partition create pa --server=s1 --device=$GPU --chunks=20   # 40 SMs
+sm-partition create pb --server=s1 --device=$GPU --chunks=30   # 60 SMs
 namespace create a --server=s1
-namespace set a --server=s1 --device=$GPU --sm-partition=pa
-# from inside a client bound to namespace a:
-CUDA_MPS_SM_PARTITION=pb <client>
-# does it land on pa (20 chunks, enforced) or pb (40 chunks, bypassed)?
+namespace set a --server=s1 --device=$GPU --sm-partition=pa    # a bound to the 40-SM partition
 ```
 
-This doc proceeds on the assumption that the answer could go either way,
-and flags every place the answer changes the design.
+Then, three client runs, all `CUDA_MPS_PIPE_DIRECTORY` pointed at
+namespace `a`'s pipe (`.../pipe/s1/a`):
+
+| Run | Client env | Unique SMs touched |
+|---|---|---|
+| baseline | (no `CUDA_MPS_SM_PARTITION` set) | **40** |
+| override | `CUDA_MPS_SM_PARTITION=pb` (60-SM partition, *not* bound to `a`) | **40** |
+| sanity | `CUDA_MPS_SM_PARTITION=pa` (matches `a`'s own binding) | **40** |
+
+The override run did not error and did not get silently granted `pb`'s 60
+SMs — it landed on exactly the same 40 SMs as the unmodified baseline.
+**`namespace set --sm-partition=` is authoritative against the client's
+own `CUDA_MPS_SM_PARTITION` on this driver.** This is the opposite finding
+from issue #143, but it is not a contradiction: #143 (and this repo's
+`manager.go` doc comment) describe a client picking a partition with *no*
+admin-side namespace binding in the picture at all. Once an admin sets
+`namespace set --sm-partition=`, the client's own env var appears to be
+ignored/overridden by the control daemon the same way it already does for
+`CUDA_MPS_ACTIVE_THREAD_PERCENTAGE`.
+
+One side finding worth flagging separately: a client connecting to the
+**unbound `default` namespace failed to even create a CUDA context**
+(`cuInit`/`cuCtxCreate` error) as soon as *any* `sm-partition` existed on
+that device — with or without a `CUDA_MPS_SM_PARTITION` override. This
+looks like "once static partitioning is in use on a device, every
+namespace that touches that device needs an explicit partition binding,
+or clients get no device at all" rather than a partial/soft failure. Not
+confirmed against upstream docs or source; flagged as open question §6.7.
+It does mean the forgeability question couldn't be isolated further via
+an unbound-namespace control (that control errors out regardless of the
+override, so it is not informative either way) — the baseline/override/
+sanity comparison above is the clean result, and does not depend on the
+unbound-namespace case.
+
+**Caveat on scope**: this test used a single OS user for both the
+admin-side `namespace set` call and the "attacking" client process (both
+as `we1yq`), matching how `fractiond`/`mpsd` vs. a container's own process
+would interact in the real architecture (the authority boundary here is
+the MPS namespace binding, not a Linux UID/capability boundary — the real
+deployment doesn't give containers elevated privilege either). It was not
+tested across a Linux user/cgroup/container boundary, and not tested with
+concurrent multi-tenant load (a second namespace actively using `pb` while
+`a`'s client tries to jump to it) — only that the *attempt* to select a
+different, idle partition by env var alone does not succeed.
+
+**Conclusion for the design**: `static-partition` mode can be documented
+as providing the same enforcement guarantee as `sm-sharing`/ATP does
+today (admin-side cap wins over client self-selection), not merely as a
+reservation/precision feature. The non-security reasons for it
+(`gpu-fractioning-test/docs/analysis-timeslice-vs-pct-vs-partition-2026-12-04.md`,
+§三b points 1,3,4,5,6 — exact/contention-free, elastic borrowing, etc.)
+still apply and are now additive to, not a replacement for, an isolation
+argument.
 
 ## 2. Node-side change: `mpsd` / `mpsctl` / `fractiond`
 
@@ -237,12 +294,12 @@ on the driver-620 forgeability check.
 
 ## 6. Open questions
 
-1. **(Blocking, §1)** Is `namespace set --sm-partition=` authoritative
-   against a client's own `CUDA_MPS_SM_PARTITION`, or forgeable the same
-   way issue #143 found the bare client-chosen value to be? Needs a
-   driver-620 experiment on our own A100 before static-partition mode is
-   documented as providing isolation rather than just reservation/
-   precision/elastic-borrowing.
+1. ~~**(Blocking, §1)** Is `namespace set --sm-partition=` authoritative~~
+   **Resolved 2026-12-17 (§1): yes, on driver 620.70.06** — admin-side
+   binding wins over a client's own `CUDA_MPS_SM_PARTITION`. Not yet
+   tested: concurrent contention (a second namespace actively using the
+   partition the client tries to jump to) and cross-UID/cross-container
+   isolation specifically (this run used one OS user for both sides).
 2. Multi-GPU containers under static-partition mode: a chunk pool is
    per-device, so "one container, N GPUs, one compute-portion annotation"
    (today's shape for sm-sharing, which is server-wide) needs either one
@@ -265,3 +322,11 @@ on the driver-620 forgeability check.
 6. This pass did not attempt a working K8s deployment or demo, per the
    task's own instruction — everything above is read-and-reason-about-the-
    source, not measured against a running cluster.
+7. (New, from §1's experiment) Once any `sm-partition` exists on a device,
+   a client connecting through an unbound namespace (e.g. `default`) on
+   that device fails to create a CUDA context at all, override or not.
+   Not confirmed against upstream docs/source — if real, it means
+   static-partition mode cannot be introduced gradually on a device that
+   also serves unpartitioned (`time-slicing`) containers on the same
+   device without migrating all of them to an explicit partition first.
+   Worth a dedicated follow-up experiment before relying on it.
