@@ -48,6 +48,9 @@ type detector struct {
 	// feature can't produce a false violation for a container the plugin
 	// itself would have rejected/downgraded.
 	smSharingEnabled bool
+	// staticPartitionEnabled is the cluster's installation-time
+	// static-partition chicken bit, parallel to smSharingEnabled.
+	staticPartitionEnabled bool
 	// failOpen is the create hook's fail-open policy — must match the fractiond
 	// plugin's configured value. It decides what an unusable compute-mode
 	// annotation means here, exactly as it does at creation: under fail-open the
@@ -129,7 +132,7 @@ func (d detector) check(pod *api.PodSandbox, container *api.Container) (violator
 	// mode typo suppress retroactive enforcement of valid memory annotations,
 	// which is the very case this audit exists for. Fall back to the same
 	// default and keep inspecting.
-	computeMode, err := annotations.ParseComputeMode(pod.GetAnnotations(), container.GetName(), d.annotationPrefix, d.smSharingEnabled)
+	computeMode, err := annotations.ParseComputeMode(pod.GetAnnotations(), container.GetName(), d.annotationPrefix, d.smSharingEnabled, d.staticPartitionEnabled)
 	if err != nil {
 		if !d.failOpen {
 			d.logger().Warn("audit: skipping container with unparseable GPU compute mode annotation",
@@ -247,7 +250,7 @@ func (d detector) missingInjection(cfg annotations.GPUMemoryConfig, visibleDevic
 // mounted namespace carries the right cap is a different job, and one only the
 // control daemon can answer.
 func (d detector) hasPipeMount(mounts []*api.Mount, mode annotations.ComputeMode, expectedSource, expectedDestination string) bool {
-	if mode != annotations.ComputeModeSMSharing {
+	if mode != annotations.ComputeModeSMSharing && mode != annotations.ComputeModeStaticPartition {
 		return hasMount(mounts, expectedSource, expectedDestination)
 	}
 	for _, m := range mounts {

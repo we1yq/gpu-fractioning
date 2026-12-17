@@ -80,6 +80,22 @@ const (
 	// whichever binds first binds at the right number.
 	EnvMPSPinnedDeviceMemLimit = "CUDA_MPS_PINNED_DEVICE_MEM_LIMIT"
 
+	// EnvMPSSMPartition selects which static sm-partition a client's MPS
+	// context attaches to.
+	//
+	// The create hook NEVER sets this — it is listed here only so
+	// StrippedEnvKeys can name it. For a static-partition container it is
+	// stripped from the container's own spec unconditionally, with nothing
+	// put back. This is the opposite of EnvMPSActiveThreadPercentage: that one
+	// is informational because the namespace's ceiling is authoritative
+	// against it regardless of what value the container sets, measured on
+	// driver 620.70.06 (docs/static-sm-partition-scoping.md §1) the same way
+	// it already was for ATP. There is no equivalent informational value
+	// worth leaving behind for this one, and a container that could set it at
+	// all would be the exact bare-client-value forgeability issue #143
+	// describes, moved one level rather than closed.
+	EnvMPSSMPartition = "CUDA_MPS_SM_PARTITION"
+
 	// EnvLDLibraryPath is the dynamic loader's search path, prepended with
 	// ContainerNVMLShimDir so the shadow libnvidia-ml.so.1 staged on the host is
 	// found ahead of the driver's own copy.
@@ -145,6 +161,15 @@ var EnforcementEnvKeys = []string{
 	EnvGPUMemoryLimit,
 	EnvMPSActiveThreadPercentage,
 	EnvMPSPinnedDeviceMemLimit,
+}
+
+// StrippedEnvKeys lists env vars the create hook removes from a
+// static-partition container's own spec and never replaces — see
+// EnvMPSSMPartition. Unlike EnforcementEnvKeys, there is no value to inject
+// back; the point is only that the container's own choice never reaches the
+// OCI spec at all.
+var StrippedEnvKeys = []string{
+	EnvMPSSMPartition,
 }
 
 // PinnedDeviceMemLimit renders the CUDA_MPS_PINNED_DEVICE_MEM_LIMIT value that
@@ -249,16 +274,19 @@ func PrependLibraryPath(existing, dir string) (value string, changed bool) {
 // buildAdjustment) and its audit detector (internal/audit) call this so the
 // expected mount can never drift between the two.
 //
-// The sm-sharing source here is the shared server's DEFAULT namespace, which is
-// the fallback used only when mpsd is not provisioning per-container namespaces
-// (see MPSNamespaceMount). That namespace is shared by everything routed to it
-// and is capped, if at all, by mpsd's own conservative default — it is not a
-// per-container cap and must not be treated as one.
+// The sm-sharing/static-partition source here is the shared server's DEFAULT
+// namespace, which is the fallback used only when mpsd is not provisioning
+// per-container namespaces (see MPSNamespaceMount). That namespace is shared
+// by everything routed to it and is capped, if at all, by mpsd's own
+// conservative default — it is not a per-container cap and must not be
+// treated as one.
 func MPSPipeMount(mpsPipeDir string, mode annotations.ComputeMode) (source, destination string) {
-	if mode == annotations.ComputeModeSMSharing {
-		// sm-sharing routes the container to the shared MPS server's socket
-		// on the host, mounted at a fixed in-container path that is
-		// decoupled from that host-side server/namespace naming.
+	if mode == annotations.ComputeModeSMSharing || mode == annotations.ComputeModeStaticPartition {
+		// Both route the container to the shared MPS server's socket on the
+		// host, mounted at a fixed in-container path that is decoupled from
+		// that host-side server/namespace naming. static-partition needs no
+		// context-sharing of its own, but reuses this server rather than
+		// standing up a second one — see docs/static-sm-partition-scoping.md.
 		return filepath.Join(mpsPipeDir, configuration.SharedMPSSocketPath), configuration.ContainerMPSPipeDirectory
 	}
 	// time-slicing (the default): identity mount, unchanged from today.

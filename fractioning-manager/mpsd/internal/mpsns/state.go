@@ -33,9 +33,23 @@ type Lease struct {
 	// container may be given: handed the server's directory instead, the
 	// container lands in the uncapped `default` namespace.
 	PipeDirectory string `json:"pipeDirectory"`
+	// Mode is which cap this lease carries. The zero value, ModeActiveThreadPercent,
+	// is what every lease persisted before static-partition mode existed decodes
+	// to, so an mpsd upgrade reads its old state file unchanged.
+	Mode Mode `json:"mode,omitempty"`
 	// ActiveThreadPercent is the namespace's SM ceiling, the value the
-	// container cannot raise from inside itself.
-	ActiveThreadPercent int `json:"activeThreadPercent"`
+	// container cannot raise from inside itself. Set only when Mode is
+	// ModeActiveThreadPercent.
+	ActiveThreadPercent int `json:"activeThreadPercent,omitempty"`
+	// Chunks is how many chunks of Device's pool Partition reserves. Set only
+	// when Mode is ModeStaticPartition.
+	Chunks int `json:"chunks,omitempty"`
+	// Device is the GPU UUID Partition is reserved from. Set only when Mode is
+	// ModeStaticPartition.
+	Device string `json:"device,omitempty"`
+	// Partition is the sm-partition name bound to Namespace. Set only when
+	// Mode is ModeStaticPartition.
+	Partition string `json:"partition,omitempty"`
 	// GPUUUIDs records the devices the scheduler assigned the container.
 	//
 	// It is diagnostic only. A namespace belongs to a server, not to a device,
@@ -55,6 +69,26 @@ type Lease struct {
 
 // released reports whether the lease is waiting to be deleted.
 func (l Lease) released() bool { return l.ReleasedAt != nil }
+
+// sameCap reports whether req asks for the same cap this lease already
+// carries, by Mode and the fields that matter for it.
+func (l Lease) sameCap(req Request) bool {
+	if l.Mode != req.Mode {
+		return false
+	}
+	if req.Mode == ModeStaticPartition {
+		return l.Chunks == req.Chunks && l.Device == req.Device
+	}
+	return l.ActiveThreadPercent == req.ActiveThreadPercent
+}
+
+// capDescription renders the lease's cap for an error message.
+func (l Lease) capDescription() string {
+	if l.Mode == ModeStaticPartition {
+		return fmt.Sprintf("%d chunks of device %s", l.Chunks, l.Device)
+	}
+	return fmt.Sprintf("%d%%", l.ActiveThreadPercent)
+}
 
 // state is the on-disk lease set.
 //

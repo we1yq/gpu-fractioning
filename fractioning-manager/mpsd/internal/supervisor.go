@@ -94,6 +94,13 @@ const (
 	// renders its MPS config with context-share disabled, exactly as it did
 	// before the sm-sharing feature existed.
 	DefaultSupportSMSharing = true
+
+	// DefaultSupportStaticPartition is the CLI flag default for the
+	// static-partition installation-time chicken bit, parallel to
+	// DefaultSupportSMSharing. static-partition containers are provisioned a
+	// namespace on the same shared server sm-sharing uses, so either chicken
+	// bit being on is enough to need that server; see buildNamespaceManager.
+	DefaultSupportStaticPartition = true
 )
 
 // SupervisorConfig holds all settings for the MPS daemon supervisor.

@@ -78,6 +78,8 @@ func main() {
 		NVMLShimHostDir:        stageNVMLShim(ctx, flags, logger),
 		FailOpen:               flags.failOpen,
 		SupportSMSharing:       flags.supportSMSharing,
+		SupportStaticPartition: flags.supportStaticPartition,
+		SMChunksPerDevice:      flags.smChunksPerDevice,
 		RetroactiveEnforcement: flags.retroactiveEnforcement,
 		MapDir:                 flags.mapDir,
 		LogPodEvents:           flags.logPodEvents,

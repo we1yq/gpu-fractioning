@@ -52,6 +52,15 @@ const (
 
 	// Minimum accepted annotation value, matching the documented minimum of 1 MiB.
 	minMemoryBytes = bytesPerMiB
+
+	// DefaultSMChunksPerDevice is the chunk-pool size ComputeChunks divides a
+	// portion against when the caller configures none: an A100's 54 chunks (2
+	// SM each), the device this repo's own driver-620 experiments were run
+	// against (docs/static-sm-partition-scoping.md §1). It is a fallback, not
+	// a universal constant — the pool size is device-model-dependent, and a
+	// cluster with a different GPU model needs its own configured value (see
+	// §6.3).
+	DefaultSMChunksPerDevice = 54
 )
 
 // ComputeMode selects how a fractional GPU container shares the node's GPU
@@ -69,6 +78,18 @@ const (
 	// server instead of the default one. Only meaningful for a container that
 	// also carries a GPU-memory annotation.
 	ComputeModeSMSharing ComputeMode = "sm-sharing"
+	// ComputeModeStaticPartition shares compute via a static, hardware-
+	// enforced sm-partition — a hard-walled reservation of chunks from one
+	// GPU's chunk pool (A100: 54 chunks, 2 SM each), instead of a per-
+	// namespace active-thread percentage. Routed through the same per-
+	// container MPS namespace mechanism as sm-sharing, bound to the partition
+	// instead of capped by a percentage; see
+	// docs/static-sm-partition-scoping.md. Only meaningful for a container
+	// that also carries a GPU-memory annotation and a single-GPU device
+	// assignment — a chunk pool belongs to one device, so a multi-GPU
+	// container cannot be expressed by one partition (see
+	// docs/static-sm-partition-scoping.md §6.2).
+	ComputeModeStaticPartition ComputeMode = "static-partition"
 )
 
 // GPUMemoryConfig holds the parsed GPU memory request and limit for a container.
@@ -202,16 +223,18 @@ func ParseVisibleDevices(annotations map[string]string, containerName, prefix st
 //
 // Returns ComputeModeTimeSlicing when the annotation is absent (the default,
 // matching today's only behavior), the parsed mode when the value is exactly
-// "time-slicing" or, when smSharingEnabled is true, "sm-sharing"; an error for
-// any other value, including a present-but-blank one.
+// "time-slicing" or, when the matching chicken bit is true, "sm-sharing" or
+// "static-partition"; an error for any other value, including a
+// present-but-blank one.
 //
-// smSharingEnabled is the cluster's installation-time sm-sharing chicken bit
-// (Helm value -> operator -> fractiond --support-sm-sharing flag). When false,
-// "sm-sharing" is rejected exactly like any other invalid value: the shared
-// MPS server backing it is disabled cluster-wide by the same toggle, so
-// honoring the annotation would route the container to a socket that does not
-// exist on the node.
-func ParseComputeMode(annotations map[string]string, containerName, prefix string, smSharingEnabled bool) (ComputeMode, error) {
+// smSharingEnabled and staticPartitionEnabled are the cluster's
+// installation-time chicken bits (Helm value -> operator ->
+// fractiond --support-sm-sharing / --support-static-partition flags). When a
+// mode's bit is false, that mode's value is rejected exactly like any other
+// invalid value: the shared MPS server backing it is disabled cluster-wide by
+// the same toggle, so honoring the annotation would route the container to a
+// socket that does not exist on the node.
+func ParseComputeMode(annotations map[string]string, containerName, prefix string, smSharingEnabled, staticPartitionEnabled bool) (ComputeMode, error) {
 	key := containerComputeModeAnnotationKey(prefix, containerName)
 	raw, ok := annotations[key]
 	if !ok {
@@ -230,9 +253,15 @@ func ParseComputeMode(annotations map[string]string, containerName, prefix strin
 				key, val)
 		}
 		return ComputeModeSMSharing, nil
+	case ComputeModeStaticPartition:
+		if !staticPartitionEnabled {
+			return "", fmt.Errorf("parsing annotation %q: value %q is not enabled on this cluster (static-partition support is disabled)",
+				key, val)
+		}
+		return ComputeModeStaticPartition, nil
 	default:
-		return "", fmt.Errorf("parsing annotation %q: invalid value %q, expected %q or %q",
-			key, val, ComputeModeTimeSlicing, ComputeModeSMSharing)
+		return "", fmt.Errorf("parsing annotation %q: invalid value %q, expected %q, %q or %q",
+			key, val, ComputeModeTimeSlicing, ComputeModeSMSharing, ComputeModeStaticPartition)
 	}
 }
 
@@ -299,6 +328,71 @@ func ParseComputePortion(annotations map[string]string, containerName, prefix st
 	}
 
 	return ComputePercent(portion), true, nil
+}
+
+// ParseComputeChunks extracts the share of a GPU's static-partition chunk
+// pool a container is entitled to, as a whole chunk count
+// `sm-partition create --chunks=` takes.
+//
+// It reads the same annotation ParseComputePortion does — the scheduler
+// writes one portion in (0, 1], not a mode-specific unit — and applies it
+// only under ComputeModeStaticPartition, mirroring ParseComputePortion's
+// mode and chicken-bit exclusions for exactly the same reasons (a static
+// partition is a hard reservation of chunks, wrong to apply to a
+// time-slicing tenant, and the enforcement mechanism only exists when the
+// cluster's static-partition chicken bit is on).
+//
+// chunksPerDevice is the device's total chunk pool size (54 on an A100; see
+// ComputeChunks). It is a parameter rather than a constant because the chunk
+// count is device-model-dependent — see
+// docs/static-sm-partition-scoping.md §6.3, which flags getting it from
+// per-node-model capacity rather than a single hardcoded number as unresolved
+// follow-up work; this pass takes it from the caller's own configuration.
+func ParseComputeChunks(annotations map[string]string, containerName, prefix string, mode ComputeMode, staticPartitionEnabled bool, chunksPerDevice int) (chunks int, found bool, err error) {
+	key := containerComputePortionAnnotationKey(prefix, containerName)
+	raw, ok := annotations[key]
+	if !ok {
+		return 0, false, nil
+	}
+
+	portion, parseErr := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if parseErr != nil {
+		return 0, false, fmt.Errorf("parsing annotation %q: invalid GPU portion %q: %w", key, raw, parseErr)
+	}
+	if !(portion > 0) || portion > 1 {
+		return 0, false, fmt.Errorf("parsing annotation %q: GPU portion %q is out of range, expected a value in (0, 1]", key, raw)
+	}
+
+	if !staticPartitionEnabled || mode != ComputeModeStaticPartition {
+		return 0, false, nil
+	}
+
+	return ComputeChunks(portion, chunksPerDevice), true, nil
+}
+
+// ComputeChunks converts a GPU portion in (0, 1] to the whole-chunk count
+// `sm-partition create --chunks=` takes, out of a device with chunksPerDevice
+// total chunks.
+//
+// It rounds down, then floors at 1 — the same two rules as ComputePercent,
+// for the same reason in the down direction (N co-tenants' portions summing
+// to <= 1 must not reserve more chunks than the device has: the node's own
+// chunk pool is exact and `sm-partition create` refuses to over-commit it,
+// unlike ATP's percentage, which has no pool to violate) and the same reason
+// in the floor direction (a request for less than one chunk's worth is still
+// a request for a partition, which needs at least one chunk to exist).
+//
+// Flooring can strand chunks a percentage-based scheduler decision assumed
+// were charged (see docs/static-sm-partition-scoping.md §6.3) — that
+// discrepancy is scheduler-side accounting, out of scope for this pass, and
+// not something this function can resolve on its own from one container's
+// portion.
+func ComputeChunks(portion float64, chunksPerDevice int) int {
+	chunks := int(math.Floor(portion * float64(chunksPerDevice)))
+	if chunks < 1 {
+		chunks = 1
+	}
+	return chunks
 }
 
 // ComputePercent converts a GPU portion in (0, 1] to the whole-percent

@@ -11,6 +11,7 @@ import (
 	"github.com/kai-scheduler/kai-gpu-fractioning/fractioning-manager/common/mapping/fsstore"
 	"github.com/kai-scheduler/kai-gpu-fractioning/fractioning-manager/common/mpsdrain"
 	"github.com/kai-scheduler/kai-gpu-fractioning/fractioning-manager/fractiond/internal"
+	"github.com/kai-scheduler/kai-gpu-fractioning/fractioning-manager/fractiond/internal/annotations"
 	"github.com/kai-scheduler/kai-gpu-fractioning/fractioning-manager/fractiond/internal/nvmlshim"
 	"github.com/kai-scheduler/kai-gpu-fractioning/pkg/daemonpaths"
 	"github.com/kai-scheduler/kai-gpu-fractioning/pkg/env"
@@ -44,6 +45,12 @@ type cliFlags struct {
 	// false, the gpu-compute.mode: sm-sharing annotation is rejected like any
 	// other invalid value.
 	supportSMSharing bool
+	// supportStaticPartition is the static-partition installation-time
+	// chicken bit, parallel to supportSMSharing.
+	supportStaticPartition bool
+	// smChunksPerDevice is the chunk-pool size a static-partition container's
+	// gpu-compute.portion is divided against (54 on an A100).
+	smChunksPerDevice int
 	// mapDir is the shared dir for the container->pod mapping handoff.
 	mapDir string
 	// logPodEvents logs each recorded/removed mapping event.
@@ -88,6 +95,8 @@ func parseFlags() cliFlags {
 	flag.StringVar(&f.mpsPipeDir, "pipe-dir", configuration.DefaultMPSPipeDirectory, "MPS pipe directory path")
 	flag.BoolVar(&f.failOpen, "fail-open", false, "if true, annotation parse errors skip the container instead of blocking it")
 	flag.BoolVar(&f.supportSMSharing, "support-sm-sharing", env.Bool("SUPPORT_SM_SHARING", true), "if false, the gpu-compute.mode: sm-sharing annotation is rejected like any other invalid value")
+	flag.BoolVar(&f.supportStaticPartition, "support-static-partition", env.Bool("SUPPORT_STATIC_PARTITION", true), "if false, the gpu-compute.mode: static-partition annotation is rejected like any other invalid value")
+	flag.IntVar(&f.smChunksPerDevice, "sm-chunks-per-device", env.Int("SM_CHUNKS_PER_DEVICE", annotations.DefaultSMChunksPerDevice), "the device's sm-partition chunk-pool size a static-partition container's gpu-compute.portion is divided against (54 on an A100; device-model-dependent)")
 	flag.StringVar(&f.mapDir, "map-dir", env.String("MAP_DIR", fsstore.DefaultMapDir), "shared directory for the container->pod mapping handoff read by the metrics sidecar")
 	flag.BoolVar(&f.logPodEvents, "log-pod-events", env.Bool("LOG_POD_EVENTS", false), "log each recorded/removed container->pod mapping event")
 	flag.StringVar(&f.logLevel, "log-level", "info", "log level (debug, info, warn, error)")

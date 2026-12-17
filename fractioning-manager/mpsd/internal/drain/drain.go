@@ -351,7 +351,10 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 
 	lease, err := s.namespaces.Provision(r.Context(), mpsns.Request{
 		ContainerID:         req.ContainerID,
+		Mode:                mpsns.Mode(req.Mode),
 		ActiveThreadPercent: req.ActiveThreadPercent,
+		Chunks:              req.Chunks,
+		Device:              req.Device,
 		GPUUUIDs:            req.GPUUUIDs,
 		Pod:                 req.Pod,
 		Namespace:           req.Namespace,
@@ -368,6 +371,7 @@ func (s *Server) handleProvision(w http.ResponseWriter, r *http.Request) {
 		Namespace:           lease.Namespace,
 		Server:              lease.Server,
 		ActiveThreadPercent: lease.ActiveThreadPercent,
+		Partition:           lease.Partition,
 	})
 }
 

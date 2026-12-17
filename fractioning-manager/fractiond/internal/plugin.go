@@ -86,6 +86,19 @@ type Config struct {
 	// toggle.
 	SupportSMSharing bool
 
+	// SupportStaticPartition is the cluster's installation-time
+	// static-partition chicken bit (Helm value -> operator ->
+	// --support-static-partition), parallel to SupportSMSharing.
+	SupportStaticPartition bool
+
+	// SMChunksPerDevice is the chunk-pool size a static-partition container's
+	// gpu-compute.portion is divided against (54 on an A100 — see
+	// annotations.ComputeChunks). It is configuration rather than a constant
+	// because the pool size is device-model-dependent; this pass takes one
+	// fixed value for the whole node rather than deriving it per device (see
+	// docs/static-sm-partition-scoping.md §6.3).
+	SMChunksPerDevice int
+
 	// RetroactiveEnforcement enables the audit pass on NRI (re)connect: any
 	// GPU-fractioning container found running without the expected injection is
 	// stopped so kubelet recreates it through a healthy CreateContainer hook.
@@ -167,12 +180,14 @@ type Config struct {
 // stub.CreateContainerInterface, stub.StopContainerInterface,
 // stub.RemoveContainerInterface and stub.ShutdownInterface.
 type Plugin struct {
-	AnnotationPrefix string
-	MPSPipeDirectory string
-	NVMLShimHostDir  string
-	FailOpen         bool
-	SupportSMSharing bool
-	Log              *slog.Logger
+	AnnotationPrefix       string
+	MPSPipeDirectory       string
+	NVMLShimHostDir        string
+	FailOpen               bool
+	SupportSMSharing       bool
+	SupportStaticPartition bool
+	SMChunksPerDevice      int
+	Log                    *slog.Logger
 
 	events      *events.Processor
 	adapter     adapter
@@ -226,27 +241,30 @@ func NewPlugin(cfg Config, stopper audit.ContainerStopper) (*Plugin, error) {
 			return nil, fmt.Errorf("retroactive enforcement enabled but no container stopper was provided")
 		}
 		sentinel = audit.NewSentinel(audit.Config{
-			AnnotationPrefix: cfg.AnnotationPrefix,
-			MPSPipeDirectory: cfg.MPSPipeDirectory,
-			SMSharingEnabled: cfg.SupportSMSharing,
-			FailOpen:         cfg.FailOpen,
+			AnnotationPrefix:       cfg.AnnotationPrefix,
+			MPSPipeDirectory:       cfg.MPSPipeDirectory,
+			SMSharingEnabled:       cfg.SupportSMSharing,
+			StaticPartitionEnabled: cfg.SupportStaticPartition,
+			FailOpen:               cfg.FailOpen,
 		}, stopper, log)
 	}
 
 	p := &Plugin{
-		AnnotationPrefix: cfg.AnnotationPrefix,
-		MPSPipeDirectory: cfg.MPSPipeDirectory,
-		NVMLShimHostDir:  cfg.NVMLShimHostDir,
-		FailOpen:         cfg.FailOpen,
-		SupportSMSharing: cfg.SupportSMSharing,
-		Log:              log,
-		events:           proc,
-		adapter:          adapter{annotationPrefix: cfg.AnnotationPrefix, log: log},
-		readiness:        cfg.Readiness,
-		drainer:          cfg.Drainer,
-		provisioner:      cfg.Provisioner,
-		drainTimeout:     cfg.DrainTimeout,
-		sentinel:         sentinel,
+		AnnotationPrefix:       cfg.AnnotationPrefix,
+		MPSPipeDirectory:       cfg.MPSPipeDirectory,
+		NVMLShimHostDir:        cfg.NVMLShimHostDir,
+		FailOpen:               cfg.FailOpen,
+		SupportSMSharing:       cfg.SupportSMSharing,
+		SupportStaticPartition: cfg.SupportStaticPartition,
+		SMChunksPerDevice:      cfg.SMChunksPerDevice,
+		Log:                    log,
+		events:                 proc,
+		adapter:                adapter{annotationPrefix: cfg.AnnotationPrefix, log: log},
+		readiness:              cfg.Readiness,
+		drainer:                cfg.Drainer,
+		provisioner:            cfg.Provisioner,
+		drainTimeout:           cfg.DrainTimeout,
+		sentinel:               sentinel,
 	}
 	p.SetRequestTimeoutSource(cfg.RequestTimeout)
 
@@ -420,7 +438,7 @@ func (p *Plugin) buildAdjustment(ctx context.Context, pod *api.PodSandbox, ctr *
 	// always enforced and the request is always populated for metrics.
 	gpuMemoryCfg = gpuMemoryCfg.ApplyDefaults()
 
-	computeMode, err := annotations.ParseComputeMode(pod.Annotations, ctr.Name, p.AnnotationPrefix, p.SupportSMSharing)
+	computeMode, err := annotations.ParseComputeMode(pod.Annotations, ctr.Name, p.AnnotationPrefix, p.SupportSMSharing, p.SupportStaticPartition)
 	if err != nil {
 		p.Log.Warn("failed to parse GPU compute mode annotation",
 			"container", ctr.Name,
@@ -454,13 +472,30 @@ func (p *Plugin) buildAdjustment(ctx context.Context, pod *api.PodSandbox, ctr *
 		hasComputeCap = false
 	}
 
+	computeChunks, hasComputeChunks, err := annotations.ParseComputeChunks(pod.Annotations, ctr.Name, p.AnnotationPrefix, computeMode, p.SupportStaticPartition, p.chunksPerDevice())
+	if err != nil {
+		p.Log.Warn("failed to parse GPU compute portion annotation",
+			"container", ctr.Name,
+			"pod", pod.Name,
+			"error", err,
+		)
+		if !p.FailOpen {
+			return nil, fmt.Errorf("container %q in pod %q: %w", ctr.Name, pod.Name, err)
+		}
+		p.Log.Warn("proceeding without a GPU compute cap (fail-open)",
+			"container", ctr.Name,
+			"pod", pod.Name,
+		)
+		hasComputeChunks = false
+	}
+
 	// The scheduler's device assignment is read before the adjustment is built:
 	// besides becoming NVIDIA_VISIBLE_DEVICES below, its length is how many
 	// per-device entries the MPS memory limit needs.
 	visibleDevices := annotations.ParseVisibleDevices(pod.Annotations, ctr.Name, p.AnnotationPrefix)
 	pinnedMemLimit := injection.PinnedDeviceMemLimit(gpuMemoryCfg.Limit, injection.DeviceCount(visibleDevices))
 
-	pipeSource, pipeDestination, mpsNamespace, err := p.mpsPipeMount(ctx, pod, ctr, computeMode, computePercent, hasComputeCap, visibleDevices)
+	pipeSource, pipeDestination, mpsNamespace, err := p.mpsPipeMount(ctx, pod, ctr, computeMode, computePercent, hasComputeCap, computeChunks, hasComputeChunks, visibleDevices)
 	if err != nil {
 		return nil, err
 	}
@@ -486,6 +521,15 @@ func (p *Plugin) buildAdjustment(ctx context.Context, pod *api.PodSandbox, ctr *
 	}
 	if hasComputeCap {
 		setEnforcedEnv(adj, ctr, injection.EnvMPSActiveThreadPercentage, strconv.Itoa(computePercent))
+	}
+	if computeMode == annotations.ComputeModeStaticPartition {
+		// CUDA_MPS_SM_PARTITION is never injected — see injection.EnvMPSSMPartition
+		// — and is removed if the container declared it itself, so a container
+		// cannot try to join a different partition than the one its namespace is
+		// bound to by exporting the env var MPS otherwise reads directly.
+		if containerHasEnv(ctr, injection.EnvMPSSMPartition) {
+			adj.RemoveEnv(injection.EnvMPSSMPartition)
+		}
 	}
 	adj.AddEnv(injection.EnvMPSPipeDirectory, pipeDestination)
 
@@ -520,6 +564,7 @@ func (p *Plugin) buildAdjustment(ctx context.Context, pod *api.PodSandbox, ctr *
 		"limit", gpuMemoryCfg.Limit,
 		"mpsPinnedMemoryLimit", pinnedMemLimit,
 		"mpsActiveThreadPercent", computePercent,
+		"mpsComputeChunks", computeChunks,
 		"mpsNamespace", mpsNamespace,
 		"mpsPipeSource", pipeSource,
 		"visibleDevices", visibleDevices,
@@ -533,18 +578,22 @@ func (p *Plugin) buildAdjustment(ctx context.Context, pod *api.PodSandbox, ctr *
 // mpsPipeMount decides which MPS socket directory the container is bind-mounted,
 // provisioning a namespace for it when one is called for.
 //
-// An sm-sharing container gets a namespace of its own, because that is the only
-// place a compute cap can be enforced: a per-namespace active-thread percentage
-// is a ceiling the container cannot raise, while the env var it used to get
-// instead is advisory and can be re-exported by anything inside the container.
-// The namespace's pipe directory — read back from the control daemon by mpsd,
-// never derived here — is mounted, and ONLY it: the server directory above it
-// carries the uncapped `default` namespace.
+// An sm-sharing or static-partition container gets a namespace of its own,
+// because that is the only place a compute cap can be enforced: a per-
+// namespace active-thread percentage (or sm-partition binding) is a ceiling
+// the container cannot raise, while the client-facing value it would
+// otherwise set — CUDA_MPS_ACTIVE_THREAD_PERCENTAGE, or CUDA_MPS_SM_PARTITION
+// — is either advisory or, for the partition case, not even passed through
+// (see injection.EnvMPSSMPartition). The namespace's pipe directory — read
+// back from the control daemon by mpsd, never derived here — is mounted, and
+// ONLY it: the server directory above it carries the uncapped `default`
+// namespace.
 //
 // A container with no compute portion still gets its own namespace, capped at
-// 100%. That keeps the shared server's `default` namespace empty, so it can be
-// capped low as defence in depth without penalising anyone who legitimately
-// belongs there — nobody does.
+// 100% (sm-sharing) or the whole device's chunk pool (static-partition). That
+// keeps the shared server's `default` namespace empty, so it can be capped
+// low as defence in depth without penalising anyone who legitimately belongs
+// there — nobody does.
 //
 // A provisioning failure BLOCKS the container, whatever FailOpen says. FailOpen
 // is about malformed input, where the choice is between one bad pod and a node
@@ -560,35 +609,64 @@ func (p *Plugin) mpsPipeMount(
 	computeMode annotations.ComputeMode,
 	computePercent int,
 	hasComputeCap bool,
+	computeChunks int,
+	hasComputeChunks bool,
 	visibleDevices string,
 ) (source, destination, namespace string, err error) {
-	if computeMode != annotations.ComputeModeSMSharing || p.provisioner == nil {
+	needsNamespace := computeMode == annotations.ComputeModeSMSharing || computeMode == annotations.ComputeModeStaticPartition
+	if !needsNamespace || p.provisioner == nil {
 		source, destination = injection.MPSPipeMount(p.MPSPipeDirectory, computeMode)
 		return source, destination, "", nil
 	}
 
-	// No annotated portion means no cap was asked for, which is 100% — not a
-	// reason to skip the namespace and fall back to a shared socket.
-	percent := 100
-	if hasComputeCap {
-		percent = computePercent
+	req := mpsdrain.ProvisionRequest{
+		ContainerID: ctr.GetId(),
+		GPUUUIDs:    splitDevices(visibleDevices),
+		Pod:         pod.GetName(),
+		Namespace:   pod.GetNamespace(),
+	}
+
+	if computeMode == annotations.ComputeModeStaticPartition {
+		devices := splitDevices(visibleDevices)
+		if len(devices) != 1 {
+			// A chunk pool belongs to one device; a container with zero or
+			// more than one assigned GPU cannot be expressed by the single
+			// partition this request would reserve — see
+			// docs/static-sm-partition-scoping.md §6.2.
+			return "", "", "", fmt.Errorf("container %q in pod %q: static-partition mode needs exactly one assigned GPU, got %d (%q)",
+				ctr.Name, pod.Name, len(devices), visibleDevices)
+		}
+		// No annotated portion means no cap was asked for, which is the whole
+		// device's chunk pool — not a reason to skip the namespace, the same
+		// way an unannotated sm-sharing container still gets a namespace
+		// capped at 100%.
+		chunks := p.chunksPerDevice()
+		if hasComputeChunks {
+			chunks = computeChunks
+		}
+		req.Mode = string(annotations.ComputeModeStaticPartition)
+		req.Chunks = chunks
+		req.Device = devices[0]
+	} else {
+		percent := 100
+		if hasComputeCap {
+			percent = computePercent
+		}
+		req.ActiveThreadPercent = percent
 	}
 
 	callCtx, cancel := context.WithTimeout(ctx, p.mpsdCallBudget())
 	defer cancel()
 
-	resp, err := p.provisioner.Provision(callCtx, mpsdrain.ProvisionRequest{
-		ContainerID:         ctr.GetId(),
-		ActiveThreadPercent: percent,
-		GPUUUIDs:            splitDevices(visibleDevices),
-		Pod:                 pod.GetName(),
-		Namespace:           pod.GetNamespace(),
-	})
+	resp, err := p.provisioner.Provision(callCtx, req)
 	if err != nil {
-		p.Log.Error("failed to provision an MPS namespace; refusing to create an sm-sharing container without an enforceable compute cap",
+		p.Log.Error("failed to provision an MPS namespace; refusing to create a container without an enforceable compute cap",
 			"container", ctr.Name,
 			"pod", pod.Name,
-			"activeThreadPercent", percent,
+			"computeMode", computeMode,
+			"activeThreadPercent", req.ActiveThreadPercent,
+			"chunks", req.Chunks,
+			"device", req.Device,
 			"error", err,
 		)
 		return "", "", "", fmt.Errorf("container %q in pod %q: provisioning its MPS namespace: %w", ctr.Name, pod.Name, err)
@@ -599,6 +677,15 @@ func (p *Plugin) mpsPipeMount(
 
 	source, destination = injection.MPSNamespaceMount(resp.PipeDirectory)
 	return source, destination, resp.Namespace, nil
+}
+
+// chunksPerDevice returns the configured static-partition chunk-pool size, or
+// annotations.DefaultSMChunksPerDevice when none was configured.
+func (p *Plugin) chunksPerDevice() int {
+	if p.SMChunksPerDevice > 0 {
+		return p.SMChunksPerDevice
+	}
+	return annotations.DefaultSMChunksPerDevice
 }
 
 // splitDevices turns the scheduler's comma-separated device assignment into a

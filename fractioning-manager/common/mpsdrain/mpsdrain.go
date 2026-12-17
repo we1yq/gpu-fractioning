@@ -110,7 +110,13 @@ type ProvisionRequest struct {
 	// the namespace: mpsd derives the namespace name from it, and it is what
 	// ReleaseRequest gives back.
 	ContainerID string `json:"containerId"`
-	// ActiveThreadPercent is the ceiling to put on the namespace, 1..100.
+	// Mode selects the cap: "" (the zero value) for today's per-namespace
+	// active-thread percentage, or "static-partition" for an sm-partition
+	// bound to the namespace instead. Mirrors mpsns.Mode so this package does
+	// not import mpsd's internal packages.
+	Mode string `json:"mode,omitempty"`
+	// ActiveThreadPercent is the ceiling to put on the namespace, 1..100. Read
+	// only when Mode is "".
 	//
 	// A whole percent rather than the scheduler's (0, 1] portion, because the
 	// portion→percent conversion is where the rounding rule lives (floor, with
@@ -119,7 +125,15 @@ type ProvisionRequest struct {
 	// already applied it — see annotations.ComputePercent — and sending the
 	// raw portion would mean implementing it a second time in mpsd, where a
 	// divergence between the two would be invisible.
-	ActiveThreadPercent int `json:"activeThreadPercent"`
+	ActiveThreadPercent int `json:"activeThreadPercent,omitempty"`
+	// Chunks is how many chunks of Device's pool to reserve. Read only when
+	// Mode is "static-partition"; the portion→chunks conversion lives in
+	// fractiond's annotations package, mirroring ActiveThreadPercent above.
+	Chunks int `json:"chunks,omitempty"`
+	// Device is the GPU UUID the partition is reserved from. Required, and
+	// read only, when Mode is "static-partition" — a chunk pool belongs to one
+	// device, unlike an active-thread percentage, which is server-wide.
+	Device string `json:"device,omitempty"`
 	// GPUUUIDs are the GPUs the scheduler assigned the container. mpsd records
 	// them against the namespace for diagnostics; an MPS namespace belongs to a
 	// server rather than to a device, so they do not scope the cap.
@@ -140,8 +154,11 @@ type ProvisionResponse struct {
 	// Namespace and Server name the namespace that was provisioned.
 	Namespace string `json:"namespace"`
 	Server    string `json:"server"`
-	// ActiveThreadPercent is the ceiling that was applied.
-	ActiveThreadPercent int `json:"activeThreadPercent"`
+	// ActiveThreadPercent is the ceiling that was applied, when Mode was "".
+	ActiveThreadPercent int `json:"activeThreadPercent,omitempty"`
+	// Partition is the sm-partition name bound to Namespace, when Mode was
+	// "static-partition".
+	Partition string `json:"partition,omitempty"`
 }
 
 // ReleaseRequest gives a container's namespace back.

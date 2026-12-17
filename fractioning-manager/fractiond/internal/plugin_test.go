@@ -2859,6 +2859,191 @@ func TestSMSharingKillSwitchProvisionsNothing(t *testing.T) {
 	}
 }
 
+// TestStaticPartitionContainerIsProvisionedAPartition is the static-partition
+// analogue of TestSMSharingContainerIsMountedOnlyItsOwnNamespaceDirectory:
+// the provision request carries a chunk count and a single device UUID
+// instead of a percentage, and the container gets no
+// CUDA_MPS_ACTIVE_THREAD_PERCENTAGE — static-partition has no equivalent
+// informational env var, see injection.EnvMPSSMPartition.
+func TestStaticPartitionContainerIsProvisionedAPartition(t *testing.T) {
+	prov := &fakeProvisioner{pipeDirectory: testNamespacePipeDir, namespace: "kai_abc123_0011223344"}
+	p := newProvisioningPlugin(t, prov, Config{SupportStaticPartition: true, SMChunksPerDevice: 54})
+
+	pod := &api.PodSandbox{
+		Name:      "test-pod",
+		Namespace: "team-a",
+		Annotations: map[string]string{
+			limitAnnotation:   "4Gi",
+			devicesAnnotation: "GPU-abc123",
+			portionAnnotation: "0.5",
+			modeAnnotation:    "static-partition",
+		},
+	}
+	ctr := &api.Container{Id: "container-id", Name: "trainer"}
+
+	adj, _, err := p.CreateContainer(context.Background(), pod, ctr)
+	if err != nil {
+		t.Fatalf("CreateContainer() error = %v", err)
+	}
+
+	if len(adj.Mounts) != 1 || adj.Mounts[0].Source != testNamespacePipeDir {
+		t.Fatalf("mounts = %+v, want exactly one, sourced from the namespace directory %q", adj.Mounts, testNamespacePipeDir)
+	}
+
+	entries := adjustmentEnv(adj)
+	if got := valueOfAdd(entries, injection.EnvMPSActiveThreadPercentage); got != "" {
+		t.Errorf("%s = %q, want nothing injected under static-partition", injection.EnvMPSActiveThreadPercentage, got)
+	}
+
+	requests := prov.provisionRequests()
+	if len(requests) != 1 {
+		t.Fatalf("provision requests = %d, want 1", len(requests))
+	}
+	req := requests[0]
+	if req.Mode != "static-partition" {
+		t.Errorf("provision mode = %q, want %q", req.Mode, "static-partition")
+	}
+	if req.Chunks != 27 { // floor(0.5 * 54)
+		t.Errorf("provisioned chunks = %d, want 27", req.Chunks)
+	}
+	if req.Device != "GPU-abc123" {
+		t.Errorf("provisioned device = %q, want %q", req.Device, "GPU-abc123")
+	}
+	if req.ActiveThreadPercent != 0 {
+		t.Errorf("provisioned ActiveThreadPercent = %d, want 0 (unused in this mode)", req.ActiveThreadPercent)
+	}
+}
+
+// TestStaticPartitionWithNoPortionReservesTheWholeDevice mirrors
+// TestSMSharingWithNoPortionIsStillGivenItsOwnNamespace: a container with no
+// compute-portion annotation still gets its own partition, sized at the
+// whole configured chunk pool rather than skipped.
+func TestStaticPartitionWithNoPortionReservesTheWholeDevice(t *testing.T) {
+	prov := &fakeProvisioner{pipeDirectory: testNamespacePipeDir, namespace: "kai_abc123_0011223344"}
+	p := newProvisioningPlugin(t, prov, Config{SupportStaticPartition: true, SMChunksPerDevice: 54})
+
+	pod := &api.PodSandbox{
+		Annotations: map[string]string{
+			limitAnnotation:   "4Gi",
+			devicesAnnotation: "GPU-abc123",
+			modeAnnotation:    "static-partition",
+		},
+	}
+	if _, _, err := p.CreateContainer(context.Background(), pod, &api.Container{Id: "c", Name: "trainer"}); err != nil {
+		t.Fatalf("CreateContainer() error = %v", err)
+	}
+
+	requests := prov.provisionRequests()
+	if len(requests) != 1 || requests[0].Chunks != 54 {
+		t.Fatalf("provisioned chunks = %+v, want a single request for all 54 chunks", requests)
+	}
+}
+
+// TestStaticPartitionRequiresExactlyOneDevice: a chunk pool belongs to one
+// device, so a container with zero or more than one assigned GPU cannot be
+// expressed by the single partition one provision request would reserve —
+// see docs/static-sm-partition-scoping.md §6.2. Both must be refused rather
+// than silently partitioning the first device.
+func TestStaticPartitionRequiresExactlyOneDevice(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		devices string
+	}{
+		{"no assigned device", ""},
+		{"two assigned devices", "GPU-abc123,GPU-def456"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			prov := &fakeProvisioner{pipeDirectory: testNamespacePipeDir}
+			p := newProvisioningPlugin(t, prov, Config{SupportStaticPartition: true})
+			pod := &api.PodSandbox{Annotations: map[string]string{
+				limitAnnotation: "4Gi", portionAnnotation: "0.5", modeAnnotation: "static-partition",
+			}}
+			if tt.devices != "" {
+				pod.Annotations[devicesAnnotation] = tt.devices
+			}
+			if _, _, err := p.CreateContainer(context.Background(), pod, &api.Container{Id: "c", Name: "trainer"}); err == nil {
+				t.Error("CreateContainer() error = nil, want static-partition with != 1 assigned device refused")
+			}
+			if n := len(prov.provisionRequests()); n != 0 {
+				t.Errorf("%d namespaces provisioned, want 0: the request should be refused before it reaches mpsd", n)
+			}
+		})
+	}
+}
+
+// TestStaticPartitionStripsTheClientChosenSMPartitionEnvVar is the injection
+// side of docs/static-sm-partition-scoping.md §1: CUDA_MPS_SM_PARTITION must
+// never reach a static-partition container, whatever the container's own
+// image or spec declared, so nothing inside it can even attempt to join a
+// different partition than the one its namespace is bound to.
+func TestStaticPartitionStripsTheClientChosenSMPartitionEnvVar(t *testing.T) {
+	prov := &fakeProvisioner{pipeDirectory: testNamespacePipeDir, namespace: "kai_abc123_0011223344"}
+	p := newProvisioningPlugin(t, prov, Config{SupportStaticPartition: true, SMChunksPerDevice: 54})
+
+	pod := &api.PodSandbox{
+		Annotations: map[string]string{
+			limitAnnotation:   "4Gi",
+			devicesAnnotation: "GPU-abc123",
+			portionAnnotation: "0.5",
+			modeAnnotation:    "static-partition",
+		},
+	}
+	ctr := &api.Container{
+		Id:   "container-id",
+		Name: "trainer",
+		Env:  []string{injection.EnvMPSSMPartition + "=pb"},
+	}
+
+	adj, _, err := p.CreateContainer(context.Background(), pod, ctr)
+	if err != nil {
+		t.Fatalf("CreateContainer() error = %v", err)
+	}
+
+	entries := adjustmentEnv(adj)
+	if indexOfRemoval(entries, injection.EnvMPSSMPartition) < 0 {
+		t.Errorf("%s was not removed from the container's own spec", injection.EnvMPSSMPartition)
+	}
+	if countAdds(entries, injection.EnvMPSSMPartition) != 0 {
+		t.Errorf("%s was re-added; nothing should ever set it", injection.EnvMPSSMPartition)
+	}
+}
+
+// TestStaticPartitionKillSwitchProvisionsNothing mirrors
+// TestSMSharingKillSwitchProvisionsNothing for the static-partition chicken
+// bit.
+func TestStaticPartitionKillSwitchProvisionsNothing(t *testing.T) {
+	pod := &api.PodSandbox{
+		Annotations: map[string]string{
+			limitAnnotation:   "4Gi",
+			devicesAnnotation: "GPU-abc123",
+			portionAnnotation: "0.5",
+			modeAnnotation:    "static-partition",
+		},
+	}
+
+	prov := &fakeProvisioner{pipeDirectory: testNamespacePipeDir}
+	p := newProvisioningPlugin(t, prov, Config{SupportStaticPartition: false})
+	if _, _, err := p.CreateContainer(context.Background(), pod, &api.Container{Id: "c", Name: "trainer"}); err == nil {
+		t.Error("CreateContainer() error = nil, want the static-partition annotation rejected on a cluster with it disabled")
+	}
+	if n := len(prov.provisionRequests()); n != 0 {
+		t.Errorf("%d namespaces provisioned with static-partition disabled, want 0", n)
+	}
+
+	prov = &fakeProvisioner{pipeDirectory: testNamespacePipeDir}
+	p = newProvisioningPlugin(t, prov, Config{SupportStaticPartition: false, FailOpen: true})
+	adj, _, err := p.CreateContainer(context.Background(), pod, &api.Container{Id: "c", Name: "trainer"})
+	if err != nil {
+		t.Fatalf("CreateContainer() under fail-open error = %v", err)
+	}
+	if n := len(prov.provisionRequests()); n != 0 {
+		t.Errorf("%d namespaces provisioned with static-partition disabled (fail-open), want 0", n)
+	}
+	if got := valueOfAdd(adjustmentEnv(adj), injection.EnvMPSActiveThreadPercentage); got != "" {
+		t.Errorf("%s = %q with static-partition disabled, want no compute cap at all", injection.EnvMPSActiveThreadPercentage, got)
+	}
+}
+
 // TestWithoutAProvisionerSMSharingFallsBackToTheSharedSocket pins the
 // behaviour of the kill switch on the namespace mechanism itself
 // (--namespace-isolation=false): the pre-namespace mount, and a cap that is

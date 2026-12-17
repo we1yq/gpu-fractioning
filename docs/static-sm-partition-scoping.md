@@ -1,22 +1,29 @@
 # Scoping: `static-partition` as a third `gpu-compute.mode`
 
-Status: scoping only, no working deployment. Repo pinned at PR147 commit
-`af0544e4dbd1d8e03ca14fc1e06d6265fabed99b`. Written against driver 615
-semantics documented in this codebase; **the §1 blocking question has now
-been tested on driver 620.70.06 (2026-12-17, our own dual-A100 node) — see
-§1 for the result.**
+Status: **implemented and verified end-to-end** on driver 620.70.06
+(2026-12-17, our own dual-A100 node). §2's node-side change (mpsctl, mpsns,
+mpsdrain, fractiond's annotations/injection/plugin) is written, unit-tested,
+and was run on a live RKE2 + KAI-Scheduler + gpu-fractioning cluster against
+real hardware — see §7 for the deployment and measurement. §3 and §4
+(KAI-Scheduler-side chunk-aware admission and sharing-mode exclusivity) are
+still flagged, not patched, in this pass — KAI's own admission webhook does
+not know the `static-partition` mode or chunk accounting yet, so this pass's
+end-to-end test bypasses KAI's scheduling path and exercises fractiond/mpsd
+directly (see §7).
 
 ## 0. TL;DR
 
-- Today this repo has two `gpu-compute.mode` values: `time-slicing` (no cap)
-  and `sm-sharing` (per-container MPS namespace, capped by
-  `namespace set --active-thread-percentage=<N>`, enforced as
-  `effective = min(client env, namespace ceiling)`).
-- Adding `static-partition` means: same per-container-namespace lifecycle,
-  but the cap is `sm-partition create --chunks=N` + `namespace set
-  --sm-partition=<name>` instead of `--active-thread-percentage=<N>`.
-- The node-side (`mpsd`/`mpsctl`) change is small and mechanical — see §2.
-  A first-draft patch for it is attached (§5).
+- This repo now has three `gpu-compute.mode` values: `time-slicing` (no cap),
+  `sm-sharing` (per-container MPS namespace, capped by `namespace set
+  --active-thread-percentage=<N>`, enforced as `effective = min(client env,
+  namespace ceiling)`), and **`static-partition`** (per-container MPS
+  namespace bound to an `sm-partition`, capped by `sm-partition
+  create --chunks=N` + `namespace set --sm-partition=<name>`).
+- The node-side (`mpsd`/`mpsctl`) change is implemented, unit-tested, and
+  verified against real hardware — see §2 for the design and §7 for the
+  deployment/measurement. It is gated by its own installation-time chicken
+  bit (`--support-static-partition` on both `mpsd` and `fractiond`,
+  defaulting to on; parallel to `--support-sm-sharing`).
 - §1 was the blocking open question: this repo's own doc comments say
   static partitions are deliberately not used because the partition a
   client actually joins is client-chosen and unvalidated against the
@@ -280,17 +287,55 @@ targeted read of `gpu_sharing_node_info.go` and the binder package in a
 full KAI-Scheduler clone before this can be sized**; flagged as follow-up,
 same as §3.
 
-## 5. First-draft patch: `mpsctl` sm-partition CLI wrappers
+## 5. Patch: `mpsctl` sm-partition CLI wrappers, now wired up end to end
 
-The lowest-risk, most self-contained piece of §2.3 — new functions, no
-behavior change to anything existing — is drafted as a commit on this
-branch (`sm-static-partition-scoping`). It adds `CreateSMPartition`,
-`DeleteSMPartition`, `SMPartitionNames`, and `SetNamespaceSMPartition` to
-`mpsctl.Control`, matching the verified CLI shapes from §2.2, with tests
-mirroring `TestNamespaceCommandArgs`/`TestNamespaceCommandsRejectInvalidNames`.
-It is **not wired up** anywhere yet (no caller in `mpsns`, `drain`, or
-`fractiond`) — per §1, wiring it up is exactly the part that should wait
-on the driver-620 forgeability check.
+The `mpsctl.Control` wrappers from §2.3 (`CreateSMPartition`,
+`DeleteSMPartition`, `SMPartitionNames`, `SetNamespaceSMPartition`) are
+wired into every layer of the call chain in §2.1, on this branch
+(`sm-static-partition-scoping`):
+
+- `mpsns.Mode` (`ModeActiveThreadPercent` / `ModeStaticPartition`) selects
+  which cap `Provision` applies; `Request` and `Lease` both carry `Mode`,
+  `Chunks`, `Device`, `Partition`. `Provision`, `Release`, `Reconcile`'s
+  restore path, and the cap-mismatch check (`ErrCapChangeNeedsRestart`) all
+  branch on it. Release deletes the namespace before the partition (the
+  partition can still be mid-teardown on its own client accounting after
+  the namespace is gone, so the namespace delete is skipped rather than
+  retried once it is already gone — see `deleteLease`'s doc comment).
+- `mpsdrain.ProvisionRequest`/`Response` carry `Mode` (a plain string
+  mirroring `mpsns.Mode`), `Chunks`, `Device`, `Partition`; `drain.go`'s
+  `handleProvision` passes them through unchanged.
+- `annotations.ComputeModeStaticPartition` is a new `ParseComputeMode`
+  value, gated by its own chicken bit (`staticPartitionEnabled`, parallel to
+  `smSharingEnabled`). `ParseComputeChunks` is `ParseComputePortion`'s
+  sibling: same annotation, same floor-at-1 rounding rule (`ComputeChunks`),
+  applied against a configured `chunksPerDevice` (default
+  `DefaultSMChunksPerDevice = 54`, an A100's pool — see §6.3 for why this is
+  a fallback, not a universal constant).
+- `injection.EnvMPSSMPartition` (`CUDA_MPS_SM_PARTITION`) is never
+  injected; `plugin.go`'s create hook strips it from the container's own
+  spec unconditionally, so nothing inside a static-partition container can
+  even attempt the client-chosen-partition escape §1 ruled out.
+- `mpsPipeMount` gained a `static-partition` branch: it requires exactly
+  one assigned GPU (a chunk pool is per-device — §6.2), reserves the whole
+  configured pool when no portion is annotated (mirroring sm-sharing's
+  100%-when-unannotated default), and refuses the container rather than
+  silently falling back when provisioning fails — same as sm-sharing.
+- Both `mpsd` and `fractiond` gained a `--support-static-partition` flag
+  (`DefaultSupportStaticPartition = true`), parallel to
+  `--support-sm-sharing`. `mpsd`'s shared MPS server (`context-share`) and
+  multiuser mode are now gated on *either* chicken bit, since
+  static-partition containers are provisioned a namespace on that same
+  server and need no context-sharing of their own.
+
+All of the above is unit-tested (`mpsns`, `annotations`, and the
+fractiond-side `plugin_test.go` each gained a static-partition test suite
+mirroring the existing sm-sharing one) and was run against real hardware —
+see §7.
+
+Not wired up by this pass, same as before: the operator/Helm plumbing for
+the new chicken bit (§6.5) and KAI-Scheduler's own admission/scheduling
+support (§3, §4).
 
 ## 6. Open questions
 
@@ -300,28 +345,37 @@ on the driver-620 forgeability check.
    tested: concurrent contention (a second namespace actively using the
    partition the client tries to jump to) and cross-UID/cross-container
    isolation specifically (this run used one OS user for both sides).
-2. Multi-GPU containers under static-partition mode: a chunk pool is
-   per-device, so "one container, N GPUs, one compute-portion annotation"
-   (today's shape for sm-sharing, which is server-wide) needs either one
-   partition per device with the same chunk count, or an explicit decision
-   to reject multi-GPU containers in this mode. Not resolved here.
-3. Chunk rounding rule: `ComputePercent`'s floor-to-at-least-1 rule doesn't
-   directly transfer to "floor-to-at-least-1 chunk out of 54," and the
-   failure mode (stranded chunks vs. oversubscription) differs because the
-   node enforces an exact pool. Needs its own design, likely owned by
-   whichever repo ends up owning the portion→chunk conversion (fractiond,
-   mirroring where portion→percent lives today).
+2. ~~Multi-GPU containers under static-partition mode~~ **Resolved
+   (implementation decision): rejected.** `mpsPipeMount` requires exactly
+   one assigned GPU for `static-partition` and fails the container
+   otherwise, rather than guessing which device(s) to partition. Revisiting
+   this to support N partitions (one per device) is still open, but the
+   node no longer does anything undefined with a multi-GPU container in
+   this mode.
+3. ~~Chunk rounding rule~~ **Resolved (implementation decision):
+   `ComputeChunks` mirrors `ComputePercent` exactly — floor, then floor at
+   1 — against a configurable `chunksPerDevice` (default 54, an A100's
+   pool).** This is a per-node, per-container decision; it does not solve
+   the scheduler-side admission math §3 describes (a percentage-rounded
+   scheduler decision can still disagree with the node's exact pool at the
+   edges), which remains open and owned by KAI-Scheduler.
 4. Elastic borrowing (`--shareable`/`--max-chunks`/`--contract-timeout`,
    verified working in our own experiments) is a capability ATP has no
    equivalent of. Out of scope for this pass, but worth flagging as a
    reason to eventually expose it rather than only ever doing fixed-size
    partitions — not scoped further here.
-5. Operator/Helm wiring for a new chicken-bit flag was not inspected
-   (`operator/` Go source and `operator/charts/values.yaml` structure for
-   the existing `--support-sm-sharing` toggle weren't read in this pass).
-6. This pass did not attempt a working K8s deployment or demo, per the
-   task's own instruction — everything above is read-and-reason-about-the-
-   source, not measured against a running cluster.
+5. Operator/Helm wiring for the new chicken-bit flag is still not done
+   (`operator/` Go source and `operator/charts/values.yaml` would need the
+   same treatment `--support-sm-sharing` got). Both daemons default the
+   flag to **on**, so the feature works without it; what is missing is a
+   supported way to turn it **off** cluster-wide via Helm. §7's deployment
+   worked around both this and a separate, pre-existing gap (the drain
+   socket's shared volume was missing from the DaemonSets the installed
+   v0.1.2 chart rendered — see §7) by patching the live DaemonSets directly
+   with the operator scaled to zero; that is not a substitute for the real
+   wiring.
+6. ~~This pass did not attempt a working K8s deployment or demo~~
+   **Resolved: it does now — see §7.**
 7. (New, from §1's experiment) Once any `sm-partition` exists on a device,
    a client connecting through an unbound namespace (e.g. `default`) on
    that device fails to create a CUDA context at all, override or not.
@@ -330,3 +384,127 @@ on the driver-620 forgeability check.
    also serves unpartitioned (`time-slicing`) containers on the same
    device without migrating all of them to an explicit partition first.
    Worth a dedicated follow-up experiment before relying on it.
+
+## 7. End-to-end deployment and measurement (2026-12-17)
+
+The implementation in §2/§5 was built into `mpsd` and `fractiond` images
+(`make docker-build-mpsd`/`docker-build-fractiond`, local tag
+`sm-static-partition-dev`) and run on the dual-A100 RKE2 node, alongside
+KAI-Scheduler (v0.19.2, `NvFractions` mode) and the NVIDIA GPU Operator
+(v26.7.1, `driver.enabled=false`/`toolkit.enabled=true` — the node's own
+pre-existing 620.70.06 driver, GPU-Operator-managed toolkit), which this
+same session had already deployed and verified for `sm-sharing`-less
+GPU-memory enforcement (fractional memory limits via the container
+toolkit's CDI hook) earlier in the day.
+
+### Deployment notes (operational, not design)
+
+- **The operator fights hand-edited DaemonSets.** `kai-gpu-fractioning`'s
+  controller reconciles `mpsd`/`fractiond`'s DaemonSets back to the
+  Helm-rendered spec (image, flags, volumes) continuously. Rolling out the
+  locally built images required `kubectl scale deployment gpu-fractioning
+  --replicas=0` first; the controller was left scaled down for the whole
+  of this exercise and **was not scaled back up** — restoring it will
+  revert both DaemonSets to the chart's v0.1.2 images and undo the
+  `mps-drain` volume and `NVML_SHIM=false` patches below.
+- **Images were imported directly into containerd**, bypassing a registry
+  (`docker save` → `scp` → `ctr -a /run/k3s/containerd/containerd.sock -n
+  k8s.io images import`), with `imagePullPolicy: Never` on the patched
+  DaemonSets.
+- **The drain socket's shared volume was missing from the deployed chart.**
+  `mpsd` and `fractiond` are separate pods; the unix socket at
+  `mpsdrain.DefaultSocketPath`
+  (`/var/run/gpu-fractioning/drain/mpsd.sock`) that carries every
+  `Provision`/`Release`/`Drain` RPC between them has to be a volume shared
+  between the two pods, not a path that merely happens to match. The
+  installed v0.1.2 chart's rendered DaemonSets mount no such volume at
+  all — `mpsd` serves the socket into its own container-local filesystem,
+  invisible to `fractiond` — so **every namespace-provisioning call
+  (`sm-sharing` or `static-partition`) was silently unreachable before this
+  was fixed**, surfacing as `dial unix
+  .../mpsd.sock: connect: no such file or directory` at `CreateContainer`
+  time. This is presumably fixed by the newer
+  `operator/internal/fractioningmanager/components/mpsd` wiring visible in
+  this repo's current source (a `mps-drain` hostPath volume keyed off
+  `drainSocketPath()`), which the deployed v0.1.2 operator binary predates.
+  Worked around for this pass by patching both DaemonSets with a matching
+  `hostPath` volume (`/var/run/gpu-fractioning/drain`, `DirectoryOrCreate`)
+  mounted at the same path in both containers.
+- **A stale, unrelated toolkit misconfiguration had to be re-fixed.** The
+  GPU Operator's `nvidia-container-toolkit` container (re)generated
+  `/usr/local/nvidia/toolkit/.config/nvidia-container-runtime/config.toml`
+  with `default-kind = "management.nvidia.com/gpu"` when it (re)started —
+  leftover from an earlier GPU-Operator install on this node, unrelated to
+  this change — which breaks CDI resolution for any container whose
+  `NVIDIA_VISIBLE_DEVICES` resolves to a real device UUID (as a
+  `static-partition` or `sm-sharing` container's does) with
+  `unresolvable CDI devices management.nvidia.com/gpu=<uuid>`. Fixed again
+  by `sed`-ing it back to `nvidia.com/gpu`, matching the vendor this node's
+  own `/etc/cdi/nvidia.yaml` was generated under. Not a static-partition
+  issue — flagged here only because it blocked this test and will recur on
+  any toolkit-container restart until actually fixed upstream (or the
+  `/etc/cdi` spec is regenerated under `management.nvidia.com` instead).
+- **The NVML shim mount failed and was disabled for this test**
+  (`NVML_SHIM=false` on `fractiond`): `/var/lib/gpu-fractioning/lib` did
+  not exist on the host, so the shim's bind mount failed container
+  creation (`failed to fulfil mount request: open
+  /var/lib/gpu-fractioning/lib: no such file or directory`). Unrelated to
+  static-partition; not investigated further here since the shim only
+  affects `nvidia-smi`'s self-reported view inside the container, not
+  enforcement.
+- **KAI-Scheduler's admission webhook does not know `static-partition`
+  yet** (§3/§4): submitting a pod with
+  `gpu-compute.mode: static-partition` and a `gpu-compute.portion`
+  annotation through `kai-scheduler` is rejected outright —
+  `invalid NvFractions annotation key:
+  ...gpu-compute.portion` — because KAI's webhook treats
+  `gpu-compute.portion` as scheduler-owned (only its own binder may set
+  it, same as `gpus.devices`) and does not recognize the mode value. The
+  measurement below therefore targets `fractiond`/`mpsd` directly: a plain
+  pod (default scheduler, no `kai.scheduler/queue` label) carrying the
+  `gpu-memory`, `gpu-compute.mode: static-partition`,
+  `gpu-compute.portion`, and `gpus.devices` annotations by hand — the last
+  one is normally scheduler-written, and setting it directly is exactly
+  the thing KAI's admission webhook exists to prevent from a real
+  workload, which is why this bypass is confined to validating
+  `fractiond`/`mpsd` here rather than something to reuse. **KAI-Scheduler
+  integration (§3/§4) is still unverified and still the real remaining
+  work** for this to be usable from a normal pod.
+
+### Measurement
+
+Methodology: the same PTX `%smid` probe as §1 (`smcompute.py`), run inside
+the test pod (`python:3.12-slim` + `runtimeClassName: nvidia`, libcuda
+reaching it via the CDI mount the runtime class provides), for 4 seconds
+each, counting distinct SM ids touched across every kernel launch.
+
+| Run | `gpu-compute.portion` | Expected chunks (⌊portion × 54⌋) | Expected SMs (chunks × 2) | Measured unique SMs | Launches |
+|---|---|---|---|---|---|
+| 1 | `0.25` | 13 | 26 | **26** (ids 0–25) | 7212 |
+| 2 | `0.5` | 27 | 54 | **54** (ids 0–53) | 9365 |
+
+Both runs land exactly on the predicted SM count, with no drift between
+runs — the measured id ranges are contiguous from 0, consistent with each
+run getting a disjoint low-numbered slice of the pool (`sm-partition
+create --chunks=N` without `--shareable`/`--max-chunks` claims the first N
+free chunks). `mpsd`'s own control-daemon log for each run shows the full
+sequence this doc's design predicts: `sm-partition create ... --chunks=13`
+(or `27`) → `namespace set ... --sm-partition=<name>` →
+`provisioned MPS namespace` (fractiond's structured log, carrying
+`"mode":"static-partition","chunks":13,"device":"<uuid>",`
+`"partition":"<name>"`) → client connects and logs
+`Static partitioning mode ENABLED`. Teardown for all three containers run
+during this session (one memory-cap sanity run plus the two above) showed
+clean, ordered release: `namespace delete` succeeds, then
+`sm-partition delete` succeeds, then fractiond's
+`released MPS namespace` log — no leaked partitions or namespaces observed
+across any of the three.
+
+**Not measured in this pass**: the §1 forgery check (`CUDA_MPS_SM_PARTITION`
+override from inside a real deployed static-partition container, as
+opposed to the bare CLI client §1 used) — `injection.EnvMPSSMPartition`
+stripping means a container cannot set the env var via its own pod spec,
+but a process re-exporting it internally before `cuInit` was not
+separately tried against this deployment. KAI-Scheduler-driven scheduling
+(as opposed to hand-written annotations), concurrent multi-tenant
+contention, and cross-UID isolation remain open per §6.

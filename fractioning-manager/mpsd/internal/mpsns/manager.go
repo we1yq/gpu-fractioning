@@ -47,10 +47,20 @@
 //     uncapped; mpsd additionally caps `default` itself, so that mistake costs
 //     a small share rather than the card.
 //
-// SM partitions are deliberately NOT used. They are exact and hardware-
-// enforced, but CUDA_MPS_SM_PARTITION is chosen by the client and is not
-// validated against the namespace: a container in a 40-SM namespace was
-// measured taking a 136-SM partition. They cannot be a security boundary.
+// SM partitions were deliberately not used at first, for exactly the reason
+// above: CUDA_MPS_SM_PARTITION is chosen by the client and is not validated
+// against the namespace on its own (a container in a 40-SM namespace was
+// measured taking a 136-SM partition). Measured separately, on driver
+// 620.70.06: `namespace set --sm-partition=` — the admin-side binding, not the
+// client's env var — IS authoritative, the same way a namespace's
+// active-thread percentage is. A client bound to a namespace carrying one
+// partition could not escape to a different, larger partition by exporting
+// CUDA_MPS_SM_PARTITION itself; it stayed on the bound one. See
+// docs/static-sm-partition-scoping.md §1 for the experiment. ModeStaticPartition
+// below is that binding, used the same way ModeActiveThreadPercent uses
+// --active-thread-percentage: a hard, admin-side ceiling the container cannot
+// raise from inside itself, with CUDA_MPS_SM_PARTITION itself never passed
+// through to the container (see injection.go).
 //
 // # Known residual gap
 //
@@ -114,6 +124,23 @@ const (
 // number. Swallowing it would leave a pod that looks reconfigured and is not.
 var ErrCapChangeNeedsRestart = errors.New("the MPS namespace already has a different compute cap; the container must be restarted to change it")
 
+// Mode selects which cap Provision puts on a namespace.
+type Mode string
+
+const (
+	// ModeActiveThreadPercent is today's sm-sharing cap: a per-namespace
+	// --active-thread-percentage, authoritative against the client's own
+	// CUDA_MPS_ACTIVE_THREAD_PERCENTAGE. The zero value of Mode, so every
+	// existing caller that never sets it keeps this behavior unchanged.
+	ModeActiveThreadPercent Mode = ""
+	// ModeStaticPartition binds the namespace to an sm-partition reserved from
+	// one device's chunk pool instead: `sm-partition create` + `namespace set
+	// --sm-partition=`. Authoritative the same way, against the client's own
+	// CUDA_MPS_SM_PARTITION — see the package doc and
+	// docs/static-sm-partition-scoping.md §1.
+	ModeStaticPartition Mode = "static-partition"
+)
+
 // Control is the slice of the MPS control daemon this package drives.
 // *mpsctl.Control implements it; tests substitute a fake at this seam rather
 // than shelling out to a real nvidia-cuda-mps-control.
@@ -123,6 +150,13 @@ type Control interface {
 	DeleteNamespace(ctx context.Context, server, name string) error
 	NamespacePipeDirectory(ctx context.Context, server, name string) (string, error)
 	NamespaceNames(ctx context.Context, server string) ([]string, error)
+
+	// CreateSMPartition, DeleteSMPartition and SetNamespaceSMPartition drive
+	// ModeStaticPartition the same way the namespace methods above drive
+	// ModeActiveThreadPercent.
+	CreateSMPartition(ctx context.Context, server, device, name string, chunks int) error
+	DeleteSMPartition(ctx context.Context, server, device, name string) error
+	SetNamespaceSMPartition(ctx context.Context, server, device, namespace, partition string) error
 }
 
 // LivenessFunc reports whether a container still exists on the node.
@@ -132,8 +166,21 @@ type LivenessFunc func(containerID string) (bool, error)
 type Request struct {
 	// ContainerID is the runtime's container id.
 	ContainerID string
+	// Mode selects the cap. The zero value, ModeActiveThreadPercent, is the
+	// pre-existing behavior.
+	Mode Mode
 	// ActiveThreadPercent is the ceiling to put on the namespace, 1..100.
+	// Read only when Mode is ModeActiveThreadPercent.
 	ActiveThreadPercent int
+	// Chunks is how many chunks of Device's pool to reserve as the container's
+	// partition. Read only when Mode is ModeStaticPartition.
+	Chunks int
+	// Device is the GPU UUID the partition is reserved from. Required, and
+	// read only, when Mode is ModeStaticPartition: a chunk pool belongs to one
+	// device, unlike an active-thread percentage, which is server-wide. A
+	// container assigned more than one GPU cannot be expressed by a single
+	// Request in this mode — see docs/static-sm-partition-scoping.md §6.2.
+	Device string
 	// GPUUUIDs are the devices the scheduler assigned (diagnostic; see
 	// Lease.GPUUUIDs).
 	GPUUUIDs []string
@@ -249,9 +296,8 @@ func (m *Manager) Server() string { return m.server }
 // That is what makes it survive an mpsd that lost its state and a daemon that
 // kept its namespaces, and vice versa.
 func (m *Manager) Provision(ctx context.Context, req Request) (Lease, error) {
-	if req.ActiveThreadPercent < 1 || req.ActiveThreadPercent > 100 {
-		return Lease{}, fmt.Errorf("provisioning an MPS namespace for container %q: active thread percentage %d is out of range, expected 1..100",
-			req.ContainerID, req.ActiveThreadPercent)
+	if err := validateRequest(req); err != nil {
+		return Lease{}, err
 	}
 	name, err := Name(req.ContainerID)
 	if err != nil {
@@ -268,9 +314,9 @@ func (m *Manager) Provision(ctx context.Context, req Request) (Lease, error) {
 	}
 
 	existing, known := m.leases[req.ContainerID]
-	if known && !existing.released() && existing.ActiveThreadPercent != req.ActiveThreadPercent {
-		return Lease{}, fmt.Errorf("container %q holds MPS namespace %q capped at %d%%, not %d%%: %w",
-			req.ContainerID, existing.Namespace, existing.ActiveThreadPercent, req.ActiveThreadPercent, ErrCapChangeNeedsRestart)
+	if known && !existing.released() && !existing.sameCap(req) {
+		return Lease{}, fmt.Errorf("container %q holds MPS namespace %q with a different compute cap (%s): %w",
+			req.ContainerID, existing.Namespace, existing.capDescription(), ErrCapChangeNeedsRestart)
 	}
 
 	// Ask the daemon whether the namespace is already there. This is the check
@@ -307,9 +353,16 @@ func (m *Manager) Provision(ctx context.Context, req Request) (Lease, error) {
 	// provisioning failure. A namespace this manager created always gets its
 	// cap before the container's first CUDA process exists — that is the whole
 	// reason provisioning lives in CreateContainer.
+	partition := ""
+	if req.Mode == ModeStaticPartition {
+		partition = name
+	}
 	if fresh || !known || existing.released() {
-		if err := m.control.SetNamespaceActiveThreadPercentage(ctx, m.server, name, req.ActiveThreadPercent); err != nil {
+		if err := m.applyCap(ctx, name, partition, req); err != nil {
 			if fresh {
+				if partition != "" {
+					m.deleteSMPartition(ctx, req.Device, partition)
+				}
 				m.deleteNamespace(ctx, name)
 			}
 			return Lease{}, fmt.Errorf("capping MPS namespace %q for container %q: %w", name, req.ContainerID, err)
@@ -321,7 +374,11 @@ func (m *Manager) Provision(ctx context.Context, req Request) (Lease, error) {
 		Namespace:           name,
 		Server:              m.server,
 		PipeDirectory:       pipeDir,
+		Mode:                req.Mode,
 		ActiveThreadPercent: req.ActiveThreadPercent,
+		Chunks:              req.Chunks,
+		Device:              req.Device,
+		Partition:           partition,
 		GPUUUIDs:            slices.Clone(req.GPUUUIDs),
 		CreatedAt:           m.now(),
 	}
@@ -338,11 +395,48 @@ func (m *Manager) Provision(ctx context.Context, req Request) (Lease, error) {
 		"namespace", name,
 		"server", m.server,
 		"pipeDirectory", pipeDir,
+		"mode", req.Mode,
 		"activeThreadPercent", req.ActiveThreadPercent,
+		"chunks", req.Chunks,
+		"device", req.Device,
+		"partition", partition,
 		"gpuUuids", req.GPUUUIDs,
 		"created", fresh,
 	)
 	return lease, nil
+}
+
+// validateRequest rejects a Request whose fields do not make sense for its
+// Mode, before anything is created on the daemon.
+func validateRequest(req Request) error {
+	switch req.Mode {
+	case ModeStaticPartition:
+		if req.Chunks < 1 {
+			return fmt.Errorf("provisioning an MPS static partition for container %q: chunk count %d is out of range, expected at least 1",
+				req.ContainerID, req.Chunks)
+		}
+		if req.Device == "" {
+			return fmt.Errorf("provisioning an MPS static partition for container %q: a device UUID is required", req.ContainerID)
+		}
+	default:
+		if req.ActiveThreadPercent < 1 || req.ActiveThreadPercent > 100 {
+			return fmt.Errorf("provisioning an MPS namespace for container %q: active thread percentage %d is out of range, expected 1..100",
+				req.ContainerID, req.ActiveThreadPercent)
+		}
+	}
+	return nil
+}
+
+// applyCap sets the namespace's cap for req's Mode: either the active-thread
+// percentage, or a freshly created sm-partition bound to it. Callers hold m.mu.
+func (m *Manager) applyCap(ctx context.Context, name, partition string, req Request) error {
+	if req.Mode == ModeStaticPartition {
+		if err := m.control.CreateSMPartition(ctx, m.server, req.Device, partition, req.Chunks); err != nil {
+			return err
+		}
+		return m.control.SetNamespaceSMPartition(ctx, m.server, req.Device, name, partition)
+	}
+	return m.control.SetNamespaceActiveThreadPercentage(ctx, m.server, name, req.ActiveThreadPercent)
 }
 
 // Release gives up the container's namespace.
@@ -367,7 +461,7 @@ func (m *Manager) Release(ctx context.Context, containerID string) (deleted bool
 		return false, nil
 	}
 
-	if err := m.control.DeleteNamespace(ctx, lease.Server, lease.Namespace); err != nil {
+	if err := m.deleteLease(ctx, lease); err != nil {
 		now := m.now()
 		lease.ReleasedAt = &now
 		m.leases[containerID] = lease
@@ -381,6 +475,37 @@ func (m *Manager) Release(ctx context.Context, containerID string) (deleted bool
 	m.persist()
 	m.log.Info("released MPS namespace", "containerId", containerID, "namespace", lease.Namespace)
 	return true, nil
+}
+
+// deleteLease deletes everything a lease owns: the namespace, and — for
+// ModeStaticPartition — the sm-partition bound to it, deleted after the
+// namespace so nothing still references it.
+//
+// The namespace delete is skipped, not retried, once the namespace is
+// already gone — checked by reading it back rather than by trying to delete
+// it a second time, because mpsctl's errors are opaque text and "does not
+// exist" is not distinguishable from "still busy" without that read. This
+// matters for a static-partition lease specifically: the namespace can be
+// deleted successfully while the bound partition still refuses (its own
+// client accounting can lag the namespace's), and a retry that re-attempted
+// `namespace delete` on an already-gone namespace would error out before ever
+// reaching the partition delete, leaking the chunks forever. Skipping it
+// instead lets the retry fall through to the partition every time.
+//
+// A failure at either step means the lease is not fully released; the caller
+// retries the whole thing later.
+func (m *Manager) deleteLease(ctx context.Context, lease Lease) error {
+	if _, err := m.control.NamespacePipeDirectory(ctx, lease.Server, lease.Namespace); err == nil {
+		if err := m.control.DeleteNamespace(ctx, lease.Server, lease.Namespace); err != nil {
+			return fmt.Errorf("deleting MPS namespace %q: %w", lease.Namespace, err)
+		}
+	}
+	if lease.Mode == ModeStaticPartition {
+		if err := m.control.DeleteSMPartition(ctx, lease.Server, lease.Device, lease.Partition); err != nil {
+			return fmt.Errorf("deleting MPS sm-partition %q: %w", lease.Partition, err)
+		}
+	}
+	return nil
 }
 
 // Reconcile brings the control daemon and the lease set back into agreement.
@@ -525,7 +650,7 @@ func (m *Manager) pruneDeadLeases(ctx context.Context) {
 		if !lease.released() && !m.isOrphan(id, lease, now) {
 			continue
 		}
-		if err := m.control.DeleteNamespace(ctx, lease.Server, lease.Namespace); err != nil {
+		if err := m.deleteLease(ctx, lease); err != nil {
 			if !lease.released() {
 				// Mark it so the reason it is still here is recorded, and so a
 				// later sweep retries it without re-deciding liveness.
@@ -567,11 +692,22 @@ func (m *Manager) isOrphan(containerID string, lease Lease, now time.Time) bool 
 	return !live
 }
 
-// restore recreates a namespace the daemon has lost and re-applies its cap.
-// Callers hold m.mu.
+// restore recreates a namespace the daemon has lost and re-applies its cap. A
+// static-partition lease also needs its sm-partition recreated first — an MPS
+// restart destroys partitions exactly as it destroys namespaces — and bound to
+// the namespace at the same chunk count it had before. Callers hold m.mu.
 func (m *Manager) restore(ctx context.Context, lease Lease) error {
 	if err := m.control.CreateNamespace(ctx, lease.Server, lease.Namespace); err != nil {
 		return fmt.Errorf("recreating MPS namespace %q for container %q: %w", lease.Namespace, lease.ContainerID, err)
+	}
+	if lease.Mode == ModeStaticPartition {
+		if err := m.control.CreateSMPartition(ctx, lease.Server, lease.Device, lease.Partition, lease.Chunks); err != nil {
+			return fmt.Errorf("recreating MPS sm-partition %q for container %q: %w", lease.Partition, lease.ContainerID, err)
+		}
+		if err := m.control.SetNamespaceSMPartition(ctx, lease.Server, lease.Device, lease.Namespace, lease.Partition); err != nil {
+			return fmt.Errorf("re-binding MPS sm-partition %q for container %q: %w", lease.Partition, lease.ContainerID, err)
+		}
+		return nil
 	}
 	if err := m.control.SetNamespaceActiveThreadPercentage(ctx, lease.Server, lease.Namespace, lease.ActiveThreadPercent); err != nil {
 		return fmt.Errorf("re-capping MPS namespace %q for container %q: %w", lease.Namespace, lease.ContainerID, err)
@@ -584,6 +720,15 @@ func (m *Manager) restore(ctx context.Context, lease Lease) error {
 func (m *Manager) deleteNamespace(ctx context.Context, name string) {
 	if err := m.control.DeleteNamespace(ctx, m.server, name); err != nil {
 		m.log.Warn("could not remove a half-provisioned MPS namespace", "namespace", name, "error", err)
+	}
+}
+
+// deleteSMPartition drops a partition created moments ago on a path that then
+// failed, so a rejected static-partition provision does not leave one behind.
+// Callers hold m.mu.
+func (m *Manager) deleteSMPartition(ctx context.Context, device, name string) {
+	if err := m.control.DeleteSMPartition(ctx, m.server, device, name); err != nil {
+		m.log.Warn("could not remove a half-provisioned MPS sm-partition", "partition", name, "device", device, "error", err)
 	}
 }
 

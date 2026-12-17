@@ -286,11 +286,12 @@ const computeModeTestKey = "nvidia.com/container.trainer.gpu-compute.mode"
 
 func TestParseComputeMode(t *testing.T) {
 	tests := []struct {
-		name             string
-		annotations      map[string]string
-		smSharingEnabled bool
-		expected         ComputeMode
-		expectedErr      bool
+		name                   string
+		annotations            map[string]string
+		smSharingEnabled       bool
+		staticPartitionEnabled bool
+		expected               ComputeMode
+		expectedErr            bool
 	}{
 		{
 			name:             "absent annotation defaults to time-slicing",
@@ -360,11 +361,30 @@ func TestParseComputeMode(t *testing.T) {
 			smSharingEnabled: true,
 			expectedErr:      true,
 		},
+		{
+			name:                   "static-partition",
+			annotations:            map[string]string{computeModeTestKey: "static-partition"},
+			staticPartitionEnabled: true,
+			expected:               ComputeModeStaticPartition,
+		},
+		{
+			name:                   "static-partition rejected when disabled cluster-wide",
+			annotations:            map[string]string{computeModeTestKey: "static-partition"},
+			staticPartitionEnabled: false,
+			expectedErr:            true,
+		},
+		{
+			name:                   "static-partition and sm-sharing are independent chicken bits",
+			annotations:            map[string]string{computeModeTestKey: "static-partition"},
+			smSharingEnabled:       true,
+			staticPartitionEnabled: false,
+			expectedErr:            true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got, err := ParseComputeMode(tt.annotations, "trainer", configuration.DefaultAnnotationPrefix, tt.smSharingEnabled)
+			got, err := ParseComputeMode(tt.annotations, "trainer", configuration.DefaultAnnotationPrefix, tt.smSharingEnabled, tt.staticPartitionEnabled)
 			if tt.expectedErr {
 				if err == nil {
 					t.Errorf("ParseComputeMode() = %q, expected error", got)
@@ -881,6 +901,117 @@ func TestComputePercentIsMonotonic(t *testing.T) {
 	}
 	if previous != 100 {
 		t.Errorf("ComputePercent(1) = %d, want 100", previous)
+	}
+}
+
+// TestComputeChunksNeverOversubscribesTheDevice mirrors
+// TestComputePercentNeverOversubscribesTheCard for the chunk pool: unlike a
+// namespace's active-thread percentage, `sm-partition create` enforces an
+// exact pool, so over-committing it is not just optimistic accounting, it is
+// a create call the daemon refuses outright.
+func TestComputeChunksNeverOversubscribesTheDevice(t *testing.T) {
+	const chunksPerDevice = 54 // A100
+	splits := [][]float64{
+		{1},
+		{0.5, 0.5},
+		{0.25, 0.25, 0.25, 0.25},
+		{1.0 / 3, 1.0 / 3, 1.0 / 3},
+		{0.7, 0.2, 0.1},
+		{0.29, 0.31, 0.4},
+		{0.99, 0.01},
+		{0.3, 0.3},
+	}
+
+	for _, split := range splits {
+		var portionSum float64
+		total, floored := 0, 0
+		for _, portion := range split {
+			portionSum += portion
+			chunks := ComputeChunks(portion, chunksPerDevice)
+			if chunks < 1 || chunks > chunksPerDevice {
+				t.Fatalf("ComputeChunks(%v, %d) = %d, outside the usable range [1, %d]", portion, chunksPerDevice, chunks, chunksPerDevice)
+			}
+			if float64(chunks) > portion*float64(chunksPerDevice) {
+				if chunks != 1 {
+					t.Errorf("ComputeChunks(%v, %d) = %d, above the portion without being the 1-chunk floor", portion, chunksPerDevice, chunks)
+				}
+				floored++
+			}
+			total += chunks
+		}
+		if total > chunksPerDevice+floored {
+			t.Errorf("portions %v sum to %v of a device but their chunks sum to %d (device has %d, allowing %d for the 1-chunk floor)",
+				split, portionSum, total, chunksPerDevice, floored)
+		}
+	}
+}
+
+// TestComputeChunksFloorsAtOne: a request for less than one chunk's worth is
+// still a request for a partition, and `sm-partition create --chunks=0` is
+// not a thing — mirrors ComputePercent's 1% floor.
+func TestComputeChunksFloorsAtOne(t *testing.T) {
+	if got := ComputeChunks(0.001, 54); got != 1 {
+		t.Errorf("ComputeChunks(0.001, 54) = %d, want 1", got)
+	}
+}
+
+// TestComputeChunksWholeGPU: a portion of 1 gets the whole pool, not pool-1
+// from a stray floor.
+func TestComputeChunksWholeGPU(t *testing.T) {
+	if got := ComputeChunks(1, 54); got != 54 {
+		t.Errorf("ComputeChunks(1, 54) = %d, want 54", got)
+	}
+}
+
+// TestParseComputeChunksAppliesOnlyToStaticPartition mirrors
+// TestParseComputePortionAppliesOnlyToSMSharing: the chunk conversion must
+// not apply under any other mode, or when the cluster's static-partition
+// chicken bit is off, the same two exclusions ParseComputePortion enforces
+// for sm-sharing.
+func TestParseComputeChunksAppliesOnlyToStaticPartition(t *testing.T) {
+	annotations := map[string]string{computePortionTestKey: "0.5"}
+
+	tests := []struct {
+		name                   string
+		mode                   ComputeMode
+		staticPartitionEnabled bool
+		wantFound              bool
+	}{
+		{"static-partition, enabled", ComputeModeStaticPartition, true, true},
+		{"static-partition, disabled cluster-wide", ComputeModeStaticPartition, false, false},
+		{"time-slicing, enabled", ComputeModeTimeSlicing, true, false},
+		{"sm-sharing, enabled", ComputeModeSMSharing, true, false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			chunks, found, err := ParseComputeChunks(annotations, "trainer", configuration.DefaultAnnotationPrefix, tt.mode, tt.staticPartitionEnabled, 54)
+			if err != nil {
+				t.Fatalf("ParseComputeChunks() error = %v", err)
+			}
+			if found != tt.wantFound {
+				t.Errorf("ParseComputeChunks() found = %v, want %v", found, tt.wantFound)
+			}
+			if tt.wantFound && chunks != 27 {
+				t.Errorf("ParseComputeChunks() chunks = %d, want 27 (half of 54)", chunks)
+			}
+			if !tt.wantFound && chunks != 0 {
+				t.Errorf("ParseComputeChunks() chunks = %d, want 0 when not found", chunks)
+			}
+		})
+	}
+}
+
+// TestParseComputeChunksReportsMalformedValuesInEveryMode mirrors
+// TestParseComputePortionReportsMalformedValuesInEveryMode: a malformed
+// portion is the scheduler's problem to fix, not something to swallow just
+// because this particular container would not have been capped anyway.
+func TestParseComputeChunksReportsMalformedValuesInEveryMode(t *testing.T) {
+	annotations := map[string]string{computePortionTestKey: "not-a-number"}
+	for _, mode := range []ComputeMode{ComputeModeTimeSlicing, ComputeModeSMSharing, ComputeModeStaticPartition} {
+		_, _, err := ParseComputeChunks(annotations, "trainer", configuration.DefaultAnnotationPrefix, mode, false, 54)
+		if err == nil {
+			t.Errorf("ParseComputeChunks() in mode %q returned no error for a malformed portion", mode)
+		}
 	}
 }
 

@@ -26,6 +26,9 @@ type cliFlags struct {
 	// supportSMSharing is the sm-sharing installation-time chicken bit; when
 	// false, the generated config omits context-share/the shared server.
 	supportSMSharing bool
+	// supportStaticPartition is the static-partition installation-time
+	// chicken bit, parallel to supportSMSharing.
+	supportStaticPartition bool
 	// pipeDir is CUDA_MPS_PIPE_DIRECTORY, shared with containers.
 	pipeDir string
 	// logDir is CUDA_MPS_LOG_DIRECTORY, the daemon log output.
@@ -81,6 +84,9 @@ func parseFlags() cliFlags {
 	flag.BoolVar(&f.supportSMSharing, "support-sm-sharing",
 		env.Bool("MPS_SUPPORT_SM_SHARING", internal.DefaultSupportSMSharing),
 		"enable the shared MPS server (context-share) that fractiond routes sm-sharing containers to")
+	flag.BoolVar(&f.supportStaticPartition, "support-static-partition",
+		env.Bool("MPS_SUPPORT_STATIC_PARTITION", internal.DefaultSupportStaticPartition),
+		"enable the shared MPS server (context-share) that fractiond routes static-partition containers to, and the sm-partition verbs their namespaces are bound through")
 	flag.StringVar(&f.pipeDir, "pipe-dir",
 		env.String("CUDA_MPS_PIPE_DIRECTORY", configuration.DefaultMPSPipeDirectory),
 		"CUDA MPS pipe directory")

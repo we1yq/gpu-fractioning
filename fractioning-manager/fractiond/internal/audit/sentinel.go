@@ -41,6 +41,9 @@ type Config struct {
 	// bit, so a disabled feature can't produce a false violation for a
 	// container the hook itself would have rejected or downgraded.
 	SMSharingEnabled bool
+	// StaticPartitionEnabled is the cluster's installation-time
+	// static-partition chicken bit, parallel to SMSharingEnabled.
+	StaticPartitionEnabled bool
 	// FailOpen is the create hook's fail-open policy, which decides what an
 	// unusable compute-mode annotation means: skip the container, or audit it
 	// against the time-slicing default the hook fell back to.
@@ -55,11 +58,12 @@ func NewSentinel(cfg Config, stopper ContainerStopper, log *slog.Logger) *Sentin
 	}
 	return &Sentinel{
 		detector: detector{
-			annotationPrefix: cfg.AnnotationPrefix,
-			mpsPipeDirectory: cfg.MPSPipeDirectory,
-			smSharingEnabled: cfg.SMSharingEnabled,
-			failOpen:         cfg.FailOpen,
-			log:              log,
+			annotationPrefix:       cfg.AnnotationPrefix,
+			mpsPipeDirectory:       cfg.MPSPipeDirectory,
+			smSharingEnabled:       cfg.SMSharingEnabled,
+			staticPartitionEnabled: cfg.StaticPartitionEnabled,
+			failOpen:               cfg.FailOpen,
+			log:                    log,
 		},
 		remediator: remediator{
 			stopper: stopper,

@@ -45,14 +45,27 @@ type fakeControl struct {
 	// failList makes `namespace list` fail.
 	failList error
 
+	// partitions holds the chunk count of each existing sm-partition, by
+	// "<server>/<device>/<name>".
+	partitions map[string]int
+	// partitionBusy names partitions whose bound namespace has an attached
+	// client: `sm-partition delete` fails on those, the same way a busy
+	// namespace refuses `namespace delete`.
+	partitionBusy map[string]bool
+	// failCreatePartition, failBindPartition and failDeletePartition inject
+	// failures for the sm-partition verbs.
+	failCreatePartition, failBindPartition, failDeletePartition error
+
 	calls []string
 }
 
 func newFakeControl() *fakeControl {
 	return &fakeControl{
-		namespaces: map[string]int{"shared/default": 100},
-		busy:       map[string]bool{},
-		pipeRoot:   "/run/nvidia-mps",
+		namespaces:    map[string]int{"shared/default": 100},
+		busy:          map[string]bool{},
+		pipeRoot:      "/run/nvidia-mps",
+		partitions:    map[string]int{},
+		partitionBusy: map[string]bool{},
 	}
 }
 
@@ -137,6 +150,69 @@ func (f *fakeControl) NamespaceNames(_ context.Context, server string) ([]string
 	return names, nil
 }
 
+func (f *fakeControl) partitionKey(server, device, name string) string {
+	return server + "/" + device + "/" + name
+}
+
+func (f *fakeControl) CreateSMPartition(_ context.Context, server, device, name string, chunks int) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("sm-partition create %s/%s/%s chunks=%d", server, device, name, chunks)
+	if f.failCreatePartition != nil {
+		return f.failCreatePartition
+	}
+	key := f.partitionKey(server, device, name)
+	if _, exists := f.partitions[key]; exists {
+		return fmt.Errorf("sm-partition %q already exists", name)
+	}
+	f.partitions[key] = chunks
+	return nil
+}
+
+func (f *fakeControl) DeleteSMPartition(_ context.Context, server, device, name string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("sm-partition delete %s/%s/%s", server, device, name)
+	if f.failDeletePartition != nil {
+		return f.failDeletePartition
+	}
+	key := f.partitionKey(server, device, name)
+	if _, exists := f.partitions[key]; !exists {
+		return fmt.Errorf("sm-partition %q does not exist", name)
+	}
+	if f.partitionBusy[key] {
+		return fmt.Errorf("sm-partition %q has a bound namespace with an attached client", name)
+	}
+	delete(f.partitions, key)
+	return nil
+}
+
+func (f *fakeControl) SetNamespaceSMPartition(_ context.Context, server, device, namespace, partition string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.record("namespace set %s/%s --device=%s --sm-partition=%s", server, namespace, device, partition)
+	if f.failBindPartition != nil {
+		return f.failBindPartition
+	}
+	if _, exists := f.namespaces[f.key(server, namespace)]; !exists {
+		return fmt.Errorf("namespace %q does not exist", namespace)
+	}
+	if _, exists := f.partitions[f.partitionKey(server, device, partition)]; !exists {
+		return fmt.Errorf("sm-partition %q does not exist", partition)
+	}
+	if f.busy[f.key(server, namespace)] {
+		return fmt.Errorf("namespace %q has an active client", namespace)
+	}
+	return nil
+}
+
+func (f *fakeControl) partitionExists(server, device, name string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	_, exists := f.partitions[f.partitionKey(server, device, name)]
+	return exists
+}
+
 // percentOf returns a namespace's cap, or -1 when it does not exist.
 func (f *fakeControl) percentOf(server, name string) int {
 	f.mu.Lock()
@@ -162,6 +238,7 @@ func (f *fakeControl) dropEverything() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.namespaces = map[string]int{"shared/default": 100}
+	f.partitions = map[string]int{}
 }
 
 func (f *fakeControl) callLog() []string {
@@ -922,5 +999,200 @@ func TestGPUUUIDsAreRecordedNotInterpreted(t *testing.T) {
 	uuids[0] = "mutated"
 	if m.Leases()[0].GPUUUIDs[0] == "mutated" {
 		t.Error("the lease aliases the caller's slice")
+	}
+}
+
+// ── ModeStaticPartition ─────────────────────────────────────────────────────
+
+const testDevice = "GPU-11111111-2222-3333-4444-555555555555"
+
+// TestProvisionStaticPartitionCreatesAndBindsAPartition is the static-partition
+// analogue of TestProvisionCapsTheNamespaceBeforeHandingItOut: the namespace
+// handed out is already bound to a freshly reserved partition, not merely
+// created.
+func TestProvisionStaticPartitionCreatesAndBindsAPartition(t *testing.T) {
+	control := newFakeControl()
+	m := testManager(t, control, nil, newClock())
+
+	lease, err := m.Provision(context.Background(), Request{
+		ContainerID: testContainerID,
+		Mode:        ModeStaticPartition,
+		Chunks:      20,
+		Device:      testDevice,
+	})
+	if err != nil {
+		t.Fatalf("Provision() error = %v", err)
+	}
+	if lease.Mode != ModeStaticPartition {
+		t.Errorf("lease.Mode = %q, want %q", lease.Mode, ModeStaticPartition)
+	}
+	if lease.Partition == "" {
+		t.Error("lease.Partition is empty")
+	}
+	if lease.Chunks != 20 || lease.Device != testDevice {
+		t.Errorf("lease = {Chunks: %d, Device: %q}, want {20, %q}", lease.Chunks, lease.Device, testDevice)
+	}
+	if !control.partitionExists("shared", testDevice, lease.Partition) {
+		t.Error("sm-partition was not created on the daemon")
+	}
+	// The namespace itself still carries no active-thread percentage cap: the
+	// partition is what caps it.
+	if got := control.percentOf("shared", lease.Namespace); got != 100 {
+		t.Errorf("namespace active-thread percentage = %d%%, want the uncapped default (100%%) — static partitions cap chunks, not threads", got)
+	}
+}
+
+// TestProvisionStaticPartitionIsIdempotent mirrors TestProvisionIsIdempotent:
+// a retried provision for the same cap must not re-issue `sm-partition
+// create` or `namespace set --sm-partition=`, both of which fail once a
+// client has attached.
+func TestProvisionStaticPartitionIsIdempotent(t *testing.T) {
+	control := newFakeControl()
+	m := testManager(t, control, nil, newClock())
+
+	req := Request{ContainerID: testContainerID, Mode: ModeStaticPartition, Chunks: 20, Device: testDevice}
+	first, err := m.Provision(context.Background(), req)
+	if err != nil {
+		t.Fatalf("first Provision() error = %v", err)
+	}
+	control.setBusy("shared", first.Namespace, true)
+
+	second, err := m.Provision(context.Background(), req)
+	if err != nil {
+		t.Fatalf("second Provision() error = %v", err)
+	}
+	if second.Namespace != first.Namespace || second.Partition != first.Partition ||
+		second.Chunks != first.Chunks || second.Device != first.Device || !second.CreatedAt.Equal(first.CreatedAt) {
+		t.Errorf("second Provision() = %+v, want the identical lease %+v", second, first)
+	}
+}
+
+// TestProvisionStaticPartitionRefusesToChangeALiveCap mirrors
+// TestProvisionRefusesToChangeALiveCap: a different chunk count, or a
+// different device, on a container that already holds a partition must be
+// refused rather than silently ignored — `sm-partition` resizing needs
+// delete+recreate while no client is attached, the same hard MPS-level
+// constraint ATP's active-thread percentage has.
+func TestProvisionStaticPartitionRefusesToChangeALiveCap(t *testing.T) {
+	control := newFakeControl()
+	m := testManager(t, control, nil, newClock())
+
+	first, err := m.Provision(context.Background(), Request{
+		ContainerID: testContainerID, Mode: ModeStaticPartition, Chunks: 20, Device: testDevice,
+	})
+	if err != nil {
+		t.Fatalf("first Provision() error = %v", err)
+	}
+	control.setBusy("shared", first.Namespace, true)
+
+	_, err = m.Provision(context.Background(), Request{
+		ContainerID: testContainerID, Mode: ModeStaticPartition, Chunks: 30, Device: testDevice,
+	})
+	if !errors.Is(err, ErrCapChangeNeedsRestart) {
+		t.Errorf("Provision() with a different chunk count error = %v, want ErrCapChangeNeedsRestart", err)
+	}
+}
+
+// TestProvisionStaticPartitionRejectsAMissingDevice checks §2.2's hard
+// requirement: every sm-partition verb needs a device UUID, unlike the
+// server-wide active-thread-percentage path.
+func TestProvisionStaticPartitionRejectsAMissingDevice(t *testing.T) {
+	control := newFakeControl()
+	m := testManager(t, control, nil, newClock())
+
+	_, err := m.Provision(context.Background(), Request{ContainerID: testContainerID, Mode: ModeStaticPartition, Chunks: 20})
+	if err == nil {
+		t.Error("Provision() with no device succeeded, want an error")
+	}
+}
+
+// TestReleaseStaticPartitionDeletesBothNamespaceAndPartition checks the
+// two-object teardown §2.3 calls out: releasing a static-partition lease must
+// remove the sm-partition as well as the namespace, or chunks leak.
+func TestReleaseStaticPartitionDeletesBothNamespaceAndPartition(t *testing.T) {
+	control := newFakeControl()
+	m := testManager(t, control, nil, newClock())
+
+	lease, err := m.Provision(context.Background(), Request{
+		ContainerID: testContainerID, Mode: ModeStaticPartition, Chunks: 20, Device: testDevice,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	deleted, err := m.Release(context.Background(), testContainerID)
+	if err != nil || !deleted {
+		t.Fatalf("Release() = (%v, %v), want (true, nil)", deleted, err)
+	}
+	if control.exists("shared", lease.Namespace) {
+		t.Error("namespace still exists after Release()")
+	}
+	if control.partitionExists("shared", testDevice, lease.Partition) {
+		t.Error("sm-partition still exists after Release(); chunks were leaked")
+	}
+}
+
+// TestReleaseStaticPartitionRetriesWhenThePartitionIsStillBusy: the namespace
+// can go while a bound partition still reports a client attached (e.g. a
+// drain that freed the namespace faster than the daemon settled the
+// partition's own client accounting). That must not be treated as fully
+// released — the lease has to survive so Sweep retries the partition delete,
+// or the chunks are gone for good.
+func TestReleaseStaticPartitionRetriesWhenThePartitionIsStillBusy(t *testing.T) {
+	control := newFakeControl()
+	m := testManager(t, control, nil, newClock())
+
+	lease, err := m.Provision(context.Background(), Request{
+		ContainerID: testContainerID, Mode: ModeStaticPartition, Chunks: 20, Device: testDevice,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	control.partitionBusy[control.partitionKey("shared", testDevice, lease.Partition)] = true
+
+	deleted, err := m.Release(context.Background(), testContainerID)
+	if err != nil || deleted {
+		t.Fatalf("Release() = (%v, %v), want (false, nil)", deleted, err)
+	}
+	if control.exists("shared", lease.Namespace) {
+		t.Error("namespace should already be gone even though the partition delete was refused")
+	}
+
+	control.partitionBusy[control.partitionKey("shared", testDevice, lease.Partition)] = false
+	deleted, err = m.Release(context.Background(), testContainerID)
+	if err != nil || !deleted {
+		t.Fatalf("retried Release() = (%v, %v), want (true, nil)", deleted, err)
+	}
+	if control.partitionExists("shared", testDevice, lease.Partition) {
+		t.Error("sm-partition still exists after the retried Release()")
+	}
+}
+
+// TestReconcileRecreatesStaticPartitionsAfterAnMPSRestart mirrors
+// TestReconcileRecreatesNamespacesAfterAnMPSRestart: an MPS restart destroys
+// partitions the same way it destroys namespaces, and Reconcile has to put
+// both back at the same chunk count and binding, for a container that is
+// still running.
+func TestReconcileRecreatesStaticPartitionsAfterAnMPSRestart(t *testing.T) {
+	control := newFakeControl()
+	m := testManager(t, control, nil, newClock())
+
+	lease, err := m.Provision(context.Background(), Request{
+		ContainerID: testContainerID, Mode: ModeStaticPartition, Chunks: 20, Device: testDevice,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	control.dropEverything()
+	if err := m.Reconcile(context.Background()); err != nil {
+		t.Fatalf("Reconcile() error = %v", err)
+	}
+
+	if !control.exists("shared", lease.Namespace) {
+		t.Error("namespace was not recreated")
+	}
+	if !control.partitionExists("shared", testDevice, lease.Partition) {
+		t.Error("sm-partition was not recreated")
 	}
 }

@@ -31,6 +31,7 @@ func main() {
 		"configPath", flags.configPath,
 		"memacctAuditLog", flags.memacctAuditLog,
 		"supportSMSharing", flags.supportSMSharing,
+		"supportStaticPartition", flags.supportStaticPartition,
 		"drainSocket", flags.drainSocket,
 		"recycleWhenIdle", flags.recycleWhenIdle,
 		"namespaceIsolation", flags.namespaceIsolation,
@@ -50,7 +51,12 @@ func main() {
 		MemacctEnabled:  internal.DefaultMemacctEnabled,
 		MemacctAuditLog: flags.memacctAuditLog,
 	}
-	if flags.supportSMSharing {
+	// static-partition containers are provisioned a namespace on the same
+	// shared server sm-sharing containers use: static partitioning needs no
+	// context-sharing of its own, but stands up no second server either, so
+	// either chicken bit being on is enough to need this one.
+	supportSharedServer := flags.supportSMSharing || flags.supportStaticPartition
+	if supportSharedServer {
 		mpsConfig.ContextShareEnabled = internal.DefaultContextShareEnabled
 		mpsConfig.ContextShareDefaultSocket = internal.DefaultContextShareDefaultSocket
 		mpsConfig.SharedServerName = internal.DefaultSharedServerName
@@ -93,7 +99,7 @@ func main() {
 		// rests on, not just a convenience for mixed UIDs — see buildMPSArgs.
 		// It follows the same toggle as the config above: killing sm-sharing
 		// must leave neither half behind.
-		Multiuser:         flags.supportSMSharing,
+		Multiuser:         supportSharedServer,
 		PipeDir:           flags.pipeDir,
 		LogDir:            flags.logDir,
 		Backoff:           flags.backoff,
@@ -160,11 +166,11 @@ func buildNamespaceManager(flags cliFlags, control *mpsctl.Control, logger *slog
 		logger.Warn("MPS namespace isolation is disabled; sm-sharing containers will not be given an enforceable compute cap")
 		return nil
 	}
-	if !flags.supportSMSharing {
-		// Not a warning: this is what the sm-sharing chicken bit being off is
-		// supposed to look like. The namespaces live on the shared server, and
-		// there is no shared server.
-		logger.Info("sm-sharing is disabled, so no per-container MPS namespaces will be provisioned")
+	if !flags.supportSMSharing && !flags.supportStaticPartition {
+		// Not a warning: this is what both chicken bits being off is supposed
+		// to look like. The namespaces live on the shared server, and there is
+		// no shared server.
+		logger.Info("sm-sharing and static-partition are both disabled, so no per-container MPS namespaces will be provisioned")
 		return nil
 	}
 
